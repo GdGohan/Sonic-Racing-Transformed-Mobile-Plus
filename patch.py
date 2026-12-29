@@ -26,6 +26,12 @@ MAIN = r'''// Front end Android (NativeActivity) - GdGohan Edition
 #include <android/sensor.h>
 #include <android_native_app_glue.h>
 #include <dlfcn.h>
+#include <jni.h>
+#include <pthread.h>
+#include <atomic>
+#include <fstream>
+#include <map>
+#include <vector>
 #include <sys/stat.h>
 #include <unistd.h>
 #include <cstdio>
@@ -38,11 +44,134 @@ MAIN = r'''// Front end Android (NativeActivity) - GdGohan Edition
 #include "host_thread.h"
 #include "zip_extract.h"
 
+namespace guest { void gl_replace_window(void* window); }
+
 namespace A = guest::android;
 namespace {
 android_app* g_app;
 bool g_booted = false;
 int g_es = 2;
+int g_rotation = 1, g_steer = -1;
+ANativeWindow* g_window = nullptr;
+std::string g_settings;
+
+// ---- Java (metodos estaticos da LauncherActivity) ----
+pthread_key_t g_env_key;
+JNIEnv* env() {
+    JNIEnv* e = nullptr;
+    if (g_app->activity->vm->GetEnv((void**)&e, JNI_VERSION_1_6) == JNI_OK) return e;
+    g_app->activity->vm->AttachCurrentThread(&e, nullptr);
+    pthread_setspecific(g_env_key, e);  // solta a thread quando ela terminar
+    return e;
+}
+jclass g_java;
+jmethodID g_text, g_vibrate, g_rot;
+void java_init() {
+    pthread_key_create(&g_env_key, [](void*) { g_app->activity->vm->DetachCurrentThread(); });
+    JNIEnv* e = env();
+    jobject act = g_app->activity->clazz;
+    jobject loader = e->CallObjectMethod(act, e->GetMethodID(e->GetObjectClass(act), "getClassLoader", "()Ljava/lang/ClassLoader;"));
+    jclass cl = (jclass)e->CallObjectMethod(loader,
+        e->GetMethodID(e->GetObjectClass(loader), "loadClass", "(Ljava/lang/String;)Ljava/lang/Class;"),
+        e->NewStringUTF("gg.gdgohan.saart.LauncherActivity"));
+    g_java = (jclass)e->NewGlobalRef(cl);
+    g_text = e->GetStaticMethodID(g_java, "text", "([BF)[B");
+    g_vibrate = e->GetStaticMethodID(g_java, "vibrate", "(Landroid/content/Context;I)V");
+    g_rot = e->GetStaticMethodID(g_java, "rotation", "(Landroid/app/Activity;)I");
+}
+bool rasterize(const std::string& s, float size, int* w, int* h, std::vector<uint8_t>* mask) {
+    *w = *h = 0;
+    mask->clear();
+    if (s.empty()) return true;
+    JNIEnv* e = env();
+    if (e->PushLocalFrame(8) != 0) return false;
+    jbyteArray in = e->NewByteArray((jsize)s.size());
+    e->SetByteArrayRegion(in, 0, (jsize)s.size(), (const jbyte*)s.data());
+    jbyteArray out = (jbyteArray)e->CallStaticObjectMethod(g_java, g_text, in, size);
+    bool ok = !e->ExceptionCheck() && out;
+    if (!ok) e->ExceptionClear();
+    else {
+        std::vector<uint8_t> v((size_t)e->GetArrayLength(out));
+        e->GetByteArrayRegion(out, 0, (jsize)v.size(), (jbyte*)v.data());
+        *w = v[0] | v[1] << 8;
+        *h = v[2] | v[3] << 8;
+        mask->assign(v.begin() + 4, v.end());
+    }
+    e->PopLocalFrame(nullptr);
+    return ok;
+}
+void rumble() {
+    static int last = 0, tick = 0;
+    float amp = 0, sharp = 0;
+    bool engine = false;
+    int v = g_booted && !app::paused() && guest::gl_rumble_mix(&amp, &sharp, &engine) ? (int)(amp * 255) : 0;
+    if (v > 255) v = 255;
+    if (v < 12) v = 0;
+    if ((v == 0 && last == 0) || (v != 0 && ++tick < 3 && abs(v - last) < 40)) return;
+    tick = 0;
+    last = v;
+    env()->CallStaticVoidMethod(g_java, g_vibrate, g_app->activity->clazz, v);
+}
+void poll_rotation() {
+    static int n = 0;
+    if (n++ % 30 == 0) g_rotation = env()->CallStaticIntMethod(g_java, g_rot, g_app->activity->clazz);
+}
+
+// ---- opcoes gravadas pelo menu EXTRA OPTIONS do jogo ----
+std::map<std::string, double> g_saved;
+void load_settings() {
+    std::ifstream f(g_settings);
+    std::string k;
+    double v;
+    while (f >> k >> v) g_saved[k] = v;
+}
+void save_value(const char* key, double v, bool) {
+    g_saved[key] = v;
+    std::ofstream f(g_settings, std::ios::trunc);
+    for (auto& kv : g_saved) f << kv.first << ' ' << kv.second << '\n';
+}
+double saved(const char* k, double def) {
+    auto it = g_saved.find(k);
+    return it == g_saved.end() ? def : it->second;
+}
+void apply_config(guest::HostConfig& c) {
+    // valores fixos iguais aos do front end iOS
+    c.ui_fit = true;
+    c.ssao_pc = true, c.ssao_scale = 2, c.ssao_radius = 2.0f, c.ssao_strength = 1.5f, c.ssao_strength_base = 0.749f;
+    c.haze_strength = 1.0f, c.shadow_ambient = 0.25f, c.point_light_gain = 1.0f, c.kart_sun = 0.3f;
+    c.normal_strength = 0.5f, c.tone_contrast = 1.0f;
+    c.pc_falloff = true, c.auto_exposure = true, c.shadow_depth16 = false;
+    // ajustaveis; sombras e AO comecam desligados (GPUs modestas)
+    const int shadow = (int)saved("shadow_level", 0), ao = (int)saved("ao_level", 0);
+    c.shadows = shadow > 0;
+    c.sun_only = shadow <= 0;
+    c.shadow_quality = (float)(shadow < 1 ? 1 : shadow);
+    c.ssao = ao > 0;
+    c.ao_quarter = ao == 1;
+    c.hdr = saved("hdr", 0) != 0;
+    c.edr_peak = c.edr_scene = 0.0f;  // sem tela HDR neste front end
+    c.render_scale = (float)saved("render_scale", 0);
+    c.render_mp_cap = (float)saved("render_mp_cap", 1.45);
+    c.race_fps = (float)saved("fps", 60);
+    c.aa_mode = (float)saved("aa_mode", 1);
+    if (c.aa_mode > 5) c.aa_mode = 1;  // MetalFX nao existe no Android
+    c.fsr = saved("fsr", 1) != 0;
+    c.bloom = saved("bloom_pc", 0) != 0;
+    c.bloom_pc = c.bloom != 0;
+    c.radial_blur = saved("radial_blur", 1) != 0;
+    c.show_fps = saved("show_fps", 0) != 0;
+    c.rumble = saved("rumble", 1) != 0;
+    c.foliage = saved("foliage", 1) > 0.5 ? 1.0f : 0.0f;
+    c.button_alpha = (float)saved("button_alpha", 1);
+    c.sdr_brightness = (float)saved("sdr_brightness", 1);
+    c.ssao_timing = saved("perf_timing", 0) != 0;
+    auto& m = c.settings;
+    m.shadow_level = (float)shadow, m.ao_level = (float)ao;
+    m.render_scale = (float)saved("render_scale", 0.5);
+    m.hdr = c.hdr != 0;
+    m.full_width = true;  // a tela inteira ja e usada
+    c.save_value = save_value;
+}
 
 struct Sink : guest::AudioSink {
     AAudioStream* s = nullptr;
@@ -93,7 +222,12 @@ int probe_es() {
     return 3;
 }
 
-void on_cmd(android_app*, int32_t cmd) {
+void on_cmd(android_app* a, int32_t cmd) {
+    if (cmd == APP_CMD_INIT_WINDOW && a->window) {
+        // a janela antiga morre ao minimizar: entrega a nova para a thread de desenho
+        if (g_window) guest::gl_replace_window(a->window);
+        g_window = a->window;
+    }
     if (!g_booted) return;
     if (cmd == APP_CMD_PAUSE) app::request_pause();
     if (cmd == APP_CMD_RESUME) app::request_resume();
@@ -103,12 +237,14 @@ int32_t on_input(android_app*, AInputEvent* e) {
     if (AInputEvent_getType(e) == AINPUT_EVENT_TYPE_KEY) {
         int k = AKeyEvent_getKeyCode(e);
         if (k == AKEYCODE_VOLUME_UP || k == AKEYCODE_VOLUME_DOWN) return 0;
+        if ((AInputEvent_getSource(e) & AINPUT_SOURCE_GAMEPAD) == AINPUT_SOURCE_GAMEPAD) guest::gl_set_gamepad_connected(true);
         A::push_key(AKeyEvent_getAction(e), k);
         return 1;
     }
     if ((AInputEvent_getSource(e) & AINPUT_SOURCE_JOYSTICK) == AINPUT_SOURCE_JOYSTICK) {
         float ax[48];
         for (int i = 0; i < 48; ++i) ax[i] = AMotionEvent_getAxisValue(e, i, 0);
+        guest::gl_set_gamepad_connected(true);
         A::push_joystick(ax);
         return 1;
     }
@@ -117,6 +253,20 @@ int32_t on_input(android_app*, AInputEvent* e) {
     auto send = [&](int a, size_t i) {
         A::push_touch(a, AMotionEvent_getPointerId(e, i), AMotionEvent_getX(e, i), AMotionEvent_getY(e, i));
     };
+    guest::gl_set_gamepad_connected(false);  // tocou na tela: botoes de toque voltam
+    const float W = (float)guest::host_config().width, H = (float)guest::host_config().height;
+    for (size_t i = 0; i < AMotionEvent_getPointerCount(e); ++i) {
+        const int id = AMotionEvent_getPointerId(e, i);
+        const float x = AMotionEvent_getX(e, i) / W, y = AMotionEvent_getY(e, i) / H;
+        const bool down = (act == AMOTION_EVENT_ACTION_DOWN || act == AMOTION_EVENT_ACTION_POINTER_DOWN) && i == idx;
+        const bool up = act == AMOTION_EVENT_ACTION_CANCEL ||
+                        ((act == AMOTION_EVENT_ACTION_UP || act == AMOTION_EVENT_ACTION_POINTER_UP) && i == idx);
+        if (down && g_steer < 0 && x < 0.5f) g_steer = id;
+        if (id == g_steer) {
+            guest::gl_set_steer_touch(x, y, !up);
+            if (up) g_steer = -1;
+        }
+    }
     if (act == AMOTION_EVENT_ACTION_MOVE) for (size_t i = 0; i < AMotionEvent_getPointerCount(e); ++i) send(2, i);
     else if (act == AMOTION_EVENT_ACTION_DOWN || act == AMOTION_EVENT_ACTION_POINTER_DOWN) send(0, idx);
     else send(1, idx);
@@ -130,7 +280,11 @@ void pump(int timeout) {
         if (ev == LOOPER_ID_USER) {
             ASensorEvent s;
             while (ASensorEventQueue_getEvents(g_sensors, &s, 1) > 0)
-                A::set_accelerometer(s.acceleration.x, s.acceleration.y, s.acceleration.z);
+            {
+                const float x = s.acceleration.x, y = s.acceleration.y;
+                const float up[4] = {y, x, -y, -x}, right[4] = {x, -y, -x, y};
+                A::set_accelerometer(up[g_rotation & 3], -right[g_rotation & 3], s.acceleration.z);
+            }
         }
         if (g_app->destroyRequested) _exit(0);
         timeout = 0;
@@ -140,6 +294,7 @@ void pump(int timeout) {
 
 void android_main(android_app* state) {
     g_app = state;
+    java_init();
     state->onAppCmd = on_cmd;
     state->onInputEvent = on_input;
     while (!state->window) pump(-1);
@@ -168,8 +323,11 @@ void android_main(android_app* state) {
     cfg.width = ANativeWindow_getWidth(state->window);
     cfg.height = ANativeWindow_getHeight(state->window);
     cfg.gl = guest::HostConfig::Gl::kHost;
-    cfg.aa_mode = g_es == 3 ? 1.0f : 0.0f;
-    if (g_es == 2) { cfg.fsr = false; cfg.sun_lit = false; cfg.pc_water = false; cfg.normal_maps = false;
+    g_settings = cfg.run_dir + "/port_settings.txt";
+    load_settings();
+    apply_config(cfg);
+    A::set_text_rasterizer(rasterize);
+    if (g_es == 2) { cfg.save_value = nullptr; cfg.aa_mode = 0.0f; cfg.fsr = false; cfg.sun_lit = false; cfg.pc_water = false; cfg.normal_maps = false;
                      cfg.ssao = cfg.shadows = cfg.bloom = cfg.motion_blur = 0; }
     fprintf(stderr, "OpenGL ES %d, %dx%d\n", g_es, cfg.width, cfg.height);
 
@@ -196,7 +354,11 @@ void android_main(android_app* state) {
         while (!A::finish_requested()) { app::process_lifecycle(); usleep(10000); }
         _exit(0);
     });
-    for (;;) pump(-1);
+    for (;;) {
+        pump(16);
+        poll_rotation();
+        rumble();
+    }
 }
 '''
 
@@ -205,6 +367,13 @@ JAVA = r'''package gg.gdgohan.saart;
 import android.app.Activity;
 import android.content.Intent;
 import android.database.Cursor;
+import android.content.Context;
+import android.graphics.Bitmap;
+import android.graphics.Canvas;
+import android.graphics.Paint;
+import android.os.VibrationEffect;
+import android.os.Vibrator;
+import java.nio.ByteBuffer;
 import android.net.Uri;
 import android.os.Bundle;
 import android.provider.OpenableColumns;
@@ -231,6 +400,37 @@ public class LauncherActivity extends Activity {
     TextView status;
     final Button[] picks = new Button[3];
     Button play;
+
+    /** Texto do jogo: 4 bytes (largura, altura) + mascara de cobertura. */
+    static byte[] text(byte[] utf8, float size) throws Exception {
+        String s = new String(utf8, "UTF-8");
+        Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
+        p.setTextSize(size);
+        Paint.FontMetrics m = p.getFontMetrics();
+        int w = (int) Math.ceil(p.measureText(s)), h = (int) Math.ceil(m.descent - m.ascent);
+        if (w <= 0 || h <= 0 || w > 4096 || h > 1024) return new byte[4];
+        Bitmap b = Bitmap.createBitmap(w, h, Bitmap.Config.ALPHA_8);
+        new Canvas(b).drawText(s, 0, -m.ascent, p);
+        int row = b.getRowBytes();
+        ByteBuffer px = ByteBuffer.allocate(row * h);
+        b.copyPixelsToBuffer(px);
+        byte[] out = new byte[4 + w * h];
+        out[0] = (byte) w; out[1] = (byte) (w >> 8); out[2] = (byte) h; out[3] = (byte) (h >> 8);
+        for (int y = 0; y < h; y++) System.arraycopy(px.array(), y * row, out, 4 + y * w, w);
+        b.recycle();
+        return out;
+    }
+
+    static void vibrate(Context c, int amplitude) {
+        Vibrator v = (Vibrator) c.getSystemService(Context.VIBRATOR_SERVICE);
+        if (v == null || !v.hasVibrator()) return;
+        if (amplitude <= 0) v.cancel();
+        else v.vibrate(VibrationEffect.createOneShot(100, amplitude));
+    }
+
+    static int rotation(Activity a) {
+        return a.getWindowManager().getDefaultDisplay().getRotation();
+    }
 
     static String t(String pt, String en) {
         return Locale.getDefault().getLanguage().equals("pt") ? pt : en;
@@ -392,6 +592,7 @@ MANIFEST = '''<?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android" package="gg.gdgohan.saart"
     android:versionCode="1" android:versionName="0.1">
     <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="34"/>
+    <uses-permission android:name="android.permission.VIBRATE"/>
     <uses-feature android:glEsVersion="0x00020000" android:required="true"/>
     <application android:label="SASRT GdGohan Edition" android:hasCode="true" android:icon="@mipmap/ic_launcher" android:isGame="true"
         android:extractNativeLibs="true">
@@ -426,6 +627,46 @@ if(ANDROID)
   target_compile_options(lifted PRIVATE -g0)
 endif()
 '''
+
+GL = "runtime/gles_host.cpp"
+edit(GL, "std::vector<I> attribs(U p) {", r'''// Android: a superficie da janela e refeita quando o app volta do segundo plano
+std::atomic<void*> g_next_window{nullptr};
+P g_win_dpy = nullptr, g_win_cfg = nullptr, g_win_ctx = nullptr;
+U g_win_handle = 0;
+std::vector<I> g_win_attribs;
+void swap_window() {  // chamada na thread de desenho
+    void* w = g_next_window.exchange(nullptr);
+    if (!w || !g_win_handle) return;
+    std::lock_guard<std::mutex> lk(g_mu);
+    g_platform.native_window = (decltype(g_platform.native_window))w;
+    P old = g_handles[g_win_handle];
+    gl.eglMakeCurrent(g_win_dpy, nullptr, nullptr, nullptr);
+    gl.eglDestroySurface(g_win_dpy, old);
+    P s = gl.eglCreateWindowSurface(g_win_dpy, g_win_cfg, g_platform.native_window,
+                                    g_win_attribs.empty() ? nullptr : g_win_attribs.data());
+    if (!s) { host_log("[gl] nova superficie falhou\\n"); g_next_window = w; return; }
+    g_handle_of.erase(old);
+    g_handles[g_win_handle] = s;
+    g_handle_of[s] = g_win_handle;
+    gl.eglMakeCurrent(g_win_dpy, s, s, g_win_ctx);
+    gl.eglSwapInterval(g_win_dpy, host_config().vsync ? 1 : 0);
+    host_log("[gl] superficie da janela refeita\\n");
+}
+
+std::vector<I> attribs(U p) {''')
+edit(GL, "        c->r[0] = handle_of(s); } END,\n    F(eglCreateContext)", """        c->r[0] = handle_of(s);
+        g_win_handle = c->r[0];
+        g_win_dpy = g_handles[ld_dpy];
+        g_win_cfg = g_handles[ld_cfg];
+        g_win_attribs = a; } END,
+    F(eglCreateContext)""")
+edit(GL, "    F(eglCreateWindowSurface) {  // (dpy, config, ANativeWindow*, attribs)\n        std::lock_guard<std::mutex> lk(g_mu);\n",
+     "    F(eglCreateWindowSurface) {  // (dpy, config, ANativeWindow*, attribs)\n        std::lock_guard<std::mutex> lk(g_mu);\n        const U ld_dpy = c->r[0], ld_cfg = c->r[1];\n")
+edit(GL, "        if (ok) gl_context_current(x);\n", "        if (ok) gl_context_current(x);\n        if (ok && x && c->r[1] == g_win_handle) g_win_ctx = x;\n")
+edit(GL, "        P d, s;\n        { std::lock_guard<std::mutex> lk(g_mu); d = host_of(c, c->r[0]); s = host_of(c, c->r[1]); }\n        uint64_t n",
+         "        if (c->r[1] == g_win_handle) swap_window();\n        P d, s;\n        { std::lock_guard<std::mutex> lk(g_mu); d = host_of(c, c->r[0]); s = host_of(c, c->r[1]); }\n        uint64_t n")
+edit(GL, "void gl_set_platform(const GlPlatform& p_in) {",
+     "void gl_replace_window(void* window) { g_next_window = window; }\n\nvoid gl_set_platform(const GlPlatform& p_in) {")
 
 write("platform/android/android_main.cpp", MAIN)
 write("platform/android/AndroidManifest.xml", MANIFEST)
