@@ -17,14 +17,21 @@ jobs:
           git -C src checkout "$UPSTREAM_REF"
           python3 patch.py src
 
-      - name: Baixar a SUA cópia do jogo
+      - name: Baixar APK original da release privada
         env:
-          GAME_APK_URL: ${{ secrets.GAME_APK_URL }}
+          GH_TOKEN: ${{ secrets.GH_PAT }}
         run: |
-          test -n "$GAME_APK_URL" || { echo "Crie o secret GAME_APK_URL"; exit 1; }
           mkdir -p src/original
-          curl -fL --retry 3 -o src/original/game.apk "$GAME_APK_URL"
-          cd src/original && unzip -o game.apk lib/armeabi-v7a/libASN_App_Android_10_Unity.so
+
+          gh release download assets \
+            --repo GdGohan/private-assets \
+            --pattern original.apk \
+            --dir src/original
+
+          mv src/original/original.apk src/original/game.apk
+
+          cd src/original
+          unzip -o game.apk lib/armeabi-v7a/libASN_App_Android_10_Unity.so
 
       - uses: actions/setup-python@v5
         with: { python-version: '3.12' }
