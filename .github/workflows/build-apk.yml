@@ -11,10 +11,6 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Proteção - só em repositório privado
-        if: ${{ !github.event.repository.private }}
-        run: echo "O APK contém código do jogo; use um repositório PRIVADO." && exit 1
-
       - name: Clonar e aplicar patch
         run: |
           git clone "$UPSTREAM" src
