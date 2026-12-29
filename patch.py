@@ -25,6 +25,7 @@ MAIN = r'''// Front end Android (NativeActivity) - GdGohan Edition
 #include <android/sensor.h>
 #include <android_native_app_glue.h>
 #include <dlfcn.h>
+#include <initializer_list>
 #include <jni.h>
 #include <pthread.h>
 #include <atomic>
@@ -42,10 +43,60 @@ MAIN = r'''// Front end Android (NativeActivity) - GdGohan Edition
 #include "host_config.h"
 #include "host_thread.h"
 #include "zip_extract.h"
+#include <dlfcn.h>
+#include <initializer_list>
+#include <signal.h>
+#include <ucontext.h>
+#include <unistd.h>
+#include <unwind.h>
 
 namespace guest { void gl_replace_window(void* window); }
 
 namespace A = guest::android;
+extern "C" void (*guest_fatal_hook)(const char* msg);
+
+// ---- registro de crash no log.txt (equivalente ao ios_crash.mm) ----
+namespace {
+struct Trace { int n; };
+void print_pc(int i, uintptr_t pc) {
+    Dl_info d{};
+    if (dladdr((void*)pc, &d) && d.dli_fname)
+        dprintf(2, "  #%02d %s +0x%lx %s\n", i, d.dli_fname, (unsigned long)(pc - (uintptr_t)d.dli_fbase),
+                d.dli_sname ? d.dli_sname : "");
+    else
+        dprintf(2, "  #%02d %p\n", i, (void*)pc);
+}
+_Unwind_Reason_Code on_frame(_Unwind_Context* c, void* arg) {
+    Trace* t = (Trace*)arg;
+    const uintptr_t pc = _Unwind_GetIP(c);
+    if (pc) print_pc(t->n++, pc);
+    return t->n < 40 ? _URC_NO_REASON : _URC_END_OF_STACK;
+}
+void backtrace_log() { Trace t{0}; _Unwind_Backtrace(on_frame, &t); }
+struct sigaction g_old[NSIG];
+void on_signal(int sig, siginfo_t* si, void* uc) {
+    dprintf(2, "*** CRASH sinal %d, endereco %p\n", sig, si ? si->si_addr : nullptr);
+#if defined(__aarch64__)
+    const auto& m = ((ucontext_t*)uc)->uc_mcontext;
+    print_pc(90, m.pc);        // onde falhou
+    print_pc(91, m.regs[30]);  // quem chamou
+#endif
+    backtrace_log();
+    sigaction(sig, &g_old[sig], nullptr);  // devolve ao Android (tombstone)
+    raise(sig);
+}
+void on_guest_fatal(const char* msg) {
+    dprintf(2, "*** ERRO FATAL do jogo: %s\n", msg);
+    backtrace_log();
+}
+void install_crash_log() {
+    struct sigaction a{};
+    a.sa_sigaction = on_signal;
+    a.sa_flags = SA_SIGINFO;
+    for (int sig : {SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGABRT}) sigaction(sig, &a, &g_old[sig]);
+    guest_fatal_hook = on_guest_fatal;
+}
+}  // namespace
 namespace {
 android_app* g_app;
 bool g_booted = false;
@@ -198,7 +249,7 @@ void apply_config(guest::HostConfig& c) {
     c.normal_strength = 0.5f, c.tone_contrast = 1.0f;
     c.pc_falloff = true, c.auto_exposure = true, c.shadow_depth16 = false;
     // ajustaveis; sombras e AO comecam desligados (GPUs modestas)
-    const int shadow = (int)saved("shadow_level", 0), ao = (int)saved("ao_level", 0);
+    const int shadow = (int)saved("shadow_level", 2), ao = (int)saved("ao_level", 1);
     c.shadows = shadow > 0;
     c.sun_only = shadow <= 0;
     c.shadow_quality = (float)(shadow < 1 ? 1 : shadow);
@@ -206,13 +257,13 @@ void apply_config(guest::HostConfig& c) {
     c.ao_quarter = ao == 1;
     c.hdr = saved("hdr", 0) != 0;
     c.edr_peak = c.edr_scene = 0.0f;  // sem tela HDR neste front end
-    c.render_scale = (float)saved("render_scale", 0);
-    c.render_mp_cap = (float)saved("render_mp_cap", 1.45);
+    c.render_scale = (float)saved("render_scale", 0.7);
+    c.render_mp_cap = (float)saved("render_mp_cap", 1.2);
     c.race_fps = (float)saved("fps", 60);
-    c.aa_mode = (float)saved("aa_mode", 1);
+    c.aa_mode = (float)saved("aa_mode", 5);
     if (c.aa_mode > 5) c.aa_mode = 1;  // MetalFX nao existe no Android
-    c.fsr = saved("fsr", 1) != 0;
-    c.bloom = saved("bloom_pc", 0) != 0;
+    c.fsr = saved("fsr", 0) != 0;
+    c.bloom = saved("bloom_pc", 1) != 0;
     c.bloom_pc = c.bloom != 0;
     c.radial_blur = saved("radial_blur", 1) != 0;
     c.show_fps = saved("show_fps", 0) != 0;
@@ -223,7 +274,7 @@ void apply_config(guest::HostConfig& c) {
     c.ssao_timing = saved("perf_timing", 0) != 0;
     auto& m = c.settings;
     m.shadow_level = (float)shadow, m.ao_level = (float)ao;
-    m.render_scale = (float)saved("render_scale", 0.5);
+    m.render_scale = (float)saved("render_scale", 0.7);
     m.hdr = c.hdr != 0;
     m.full_width = true;  // a tela inteira ja e usada
     c.save_value = save_value;
@@ -336,6 +387,7 @@ void android_main(android_app* state) {
     chdir(base.c_str());
     freopen((base + "/log.txt").c_str(), "w", stderr);
     setvbuf(stderr, nullptr, _IOLBF, 0);
+    install_crash_log();
 
     ASensorManager* sm = ASensorManager_getInstance();
     g_sensors = ASensorManager_createEventQueue(sm, state->looper, LOOPER_ID_USER, nullptr, nullptr);
