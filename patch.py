@@ -21,7 +21,6 @@ def write(rel, text):
 MAIN = r'''// Front end Android (NativeActivity) - GdGohan Edition
 #include <EGL/egl.h>
 #include <EGL/eglext.h>
-#include <aaudio/AAudio.h>
 #include <android/log.h>
 #include <android/sensor.h>
 #include <android_native_app_glue.h>
@@ -78,6 +77,42 @@ void java_init() {
     g_text = e->GetStaticMethodID(g_java, "text", "([BF)[B");
     g_vibrate = e->GetStaticMethodID(g_java, "vibrate", "(Landroid/content/Context;I)V");
     g_rot = e->GetStaticMethodID(g_java, "rotation", "(Landroid/app/Activity;)I");
+}
+struct Sink : guest::AudioSink {
+    jobject track = nullptr;
+    jmethodID write_id = nullptr, release_id = nullptr;
+    int bytes_per_frame = 4;
+    guest::AudioSinkStats st;
+    ~Sink() override {
+        if (!track) return;
+        env()->CallVoidMethod(track, release_id);
+        env()->DeleteGlobalRef(track);
+    }
+    bool write(const void* pcm, uint32_t frames) override {
+        st.frames_written += frames;
+        JNIEnv* e = env();
+        const jsize n = (jsize)(frames * bytes_per_frame);
+        jbyteArray a = e->NewByteArray(n);
+        e->SetByteArrayRegion(a, 0, n, (const jbyte*)pcm);
+        const int w = e->CallIntMethod(track, write_id, a, 0, n);
+        e->DeleteLocalRef(a);
+        return w >= 0;
+    }
+    guest::AudioSinkStats stats() const override { return st; }
+};
+std::unique_ptr<guest::AudioSink> make_sink(int rate, int ch, int bits, std::string* err) {
+    JNIEnv* e = env();
+    jobject t = bits == 16 ? e->CallStaticObjectMethod(g_java, e->GetStaticMethodID(g_java, "audio", "(II)Landroid/media/AudioTrack;"), rate, ch) : nullptr;
+    if (e->ExceptionCheck() || !t) { e->ExceptionClear(); *err = "AudioTrack falhou"; return nullptr; }
+    auto k = std::make_unique<Sink>();
+    k->bytes_per_frame = ch * 2;
+    k->track = e->NewGlobalRef(t);
+    jclass c = e->GetObjectClass(t);
+    k->write_id = e->GetMethodID(c, "write", "([BII)I");
+    k->release_id = e->GetMethodID(c, "release", "()V");
+    e->DeleteLocalRef(c);
+    e->DeleteLocalRef(t);
+    return k;
 }
 bool rasterize(const std::string& s, float size, int* w, int* h, std::vector<uint8_t>* mask) {
     *w = *h = 0;
@@ -171,30 +206,6 @@ void apply_config(guest::HostConfig& c) {
     m.hdr = c.hdr != 0;
     m.full_width = true;  // a tela inteira ja e usada
     c.save_value = save_value;
-}
-
-struct Sink : guest::AudioSink {
-    AAudioStream* s = nullptr;
-    guest::AudioSinkStats st;
-    ~Sink() override { if (s) { AAudioStream_requestStop(s); AAudioStream_close(s); } }
-    bool write(const void* pcm, uint32_t frames) override {
-        st.frames_written += frames;
-        return AAudioStream_write(s, pcm, (int32_t)frames, 1000000000LL) >= 0;
-    }
-    guest::AudioSinkStats stats() const override { return st; }
-};
-std::unique_ptr<guest::AudioSink> make_sink(int rate, int ch, int bits, std::string* err) {
-    AAudioStreamBuilder* b = nullptr;
-    auto k = std::make_unique<Sink>();
-    if (bits != 16 || AAudio_createStreamBuilder(&b) != AAUDIO_OK) { *err = "AAudio indisponivel"; return nullptr; }
-    AAudioStreamBuilder_setSampleRate(b, rate);
-    AAudioStreamBuilder_setChannelCount(b, ch);
-    AAudioStreamBuilder_setFormat(b, AAUDIO_FORMAT_PCM_I16);
-    AAudioStreamBuilder_setPerformanceMode(b, AAUDIO_PERFORMANCE_MODE_LOW_LATENCY);
-    aaudio_result_t r = AAudioStreamBuilder_openStream(b, &k->s);
-    AAudioStreamBuilder_delete(b);
-    if (r != AAUDIO_OK || AAudioStream_requestStart(k->s) != AAUDIO_OK) { *err = "AAudio falhou"; return nullptr; }
-    return k;
 }
 
 // O jogo pede contexto ES 2; tenta ES 3 (efeitos do port) e cai para ES 2.
@@ -305,7 +316,7 @@ void android_main(android_app* state) {
     freopen((base + "/log.txt").c_str(), "w", stderr);
     setvbuf(stderr, nullptr, _IOLBF, 0);
 
-    ASensorManager* sm = ASensorManager_getInstanceForPackage("gg.gdgohan.saart");
+    ASensorManager* sm = ASensorManager_getInstance();
     g_sensors = ASensorManager_createEventQueue(sm, state->looper, LOOPER_ID_USER, nullptr, nullptr);
     if (const ASensor* acc = ASensorManager_getDefaultSensor(sm, ASENSOR_TYPE_ACCELEROMETER)) {
         ASensorEventQueue_enableSensor(g_sensors, acc);
@@ -327,6 +338,21 @@ void android_main(android_app* state) {
     load_settings();
     apply_config(cfg);
     A::set_text_rasterizer(rasterize);
+    if (access((base + "/compat").c_str(), F_OK) == 0) {
+        // modo de teste: sem os efeitos do port, e todo erro GL vai para o log
+        cfg.sun_lit = cfg.sun_only = cfg.pc_water = cfg.normal_maps = cfg.haze = cfg.contact_shade = false;
+        cfg.fsr = cfg.blue_shift = cfg.colour_grading = cfg.radial_blur = cfg.dbg_vita_tonemap = false;
+        cfg.dbg_live_lights = cfg.dbg_glint = cfg.dbg_track_specular = false;
+        cfg.shadows = cfg.ssao = cfg.bloom = cfg.hdr = 0;
+        cfg.bloom_pc = false;
+        cfg.aa_mode = cfg.kart_sun = 0.0f;
+        cfg.gl_check = true;
+        fprintf(stderr, "[teste] modo de compatibilidade\n");
+    }
+    if (access((base + "/noaddon").c_str(), F_OK) == 0) {
+        cfg.addon_file.clear();
+        fprintf(stderr, "[teste] sem SASRT+\n");
+    }
     if (g_es == 2) { cfg.save_value = nullptr; cfg.aa_mode = 0.0f; cfg.fsr = false; cfg.sun_lit = false; cfg.pc_water = false; cfg.normal_maps = false;
                      cfg.ssao = cfg.shadows = cfg.bloom = cfg.motion_blur = 0; }
     fprintf(stderr, "OpenGL ES %d, %dx%d\n", g_es, cfg.width, cfg.height);
@@ -369,6 +395,11 @@ import android.content.Intent;
 import android.database.Cursor;
 import android.content.Context;
 import android.graphics.Bitmap;
+import android.media.AudioFormat;
+import android.media.AudioManager;
+import android.media.AudioTrack;
+import android.os.Build;
+import android.widget.CheckBox;
 import android.graphics.Canvas;
 import android.graphics.Paint;
 import android.os.VibrationEffect;
@@ -425,7 +456,32 @@ public class LauncherActivity extends Activity {
         Vibrator v = (Vibrator) c.getSystemService(Context.VIBRATOR_SERVICE);
         if (v == null || !v.hasVibrator()) return;
         if (amplitude <= 0) v.cancel();
-        else v.vibrate(VibrationEffect.createOneShot(100, amplitude));
+        else if (Build.VERSION.SDK_INT >= 26) v.vibrate(VibrationEffect.createOneShot(100, amplitude));
+        else v.vibrate(100);
+    }
+
+    static AudioTrack audio(int rate, int ch) {
+        int mask = ch == 1 ? AudioFormat.CHANNEL_OUT_MONO : AudioFormat.CHANNEL_OUT_STEREO;
+        int min = AudioTrack.getMinBufferSize(rate, mask, AudioFormat.ENCODING_PCM_16BIT);
+        AudioTrack t = new AudioTrack(AudioManager.STREAM_MUSIC, rate, mask, AudioFormat.ENCODING_PCM_16BIT,
+                Math.max(min, 4096), AudioTrack.MODE_STREAM);
+        t.play();
+        return t;
+    }
+
+    void toggle(LinearLayout box, String label, String file) {
+        final File f = new File(getExternalFilesDir(null), file);
+        CheckBox c = new CheckBox(this);
+        c.setText(label);
+        c.setChecked(f.exists());
+        c.setOnCheckedChangeListener((v, on) -> {
+            try {
+                if (on) f.createNewFile(); else f.delete();
+            } catch (IOException e) {
+                status.setText(e.getMessage());
+            }
+        });
+        box.addView(c);
     }
 
     static int rotation(Activity a) {
@@ -471,6 +527,8 @@ public class LauncherActivity extends Activity {
         play.setText(t("JOGAR", "PLAY"));
         play.setOnClickListener(v -> startActivity(new Intent(this, android.app.NativeActivity.class)));
         box.addView(play);
+        toggle(box, t("Teste: sem efeitos gráficos", "Test: no graphics effects"), "compat");
+        toggle(box, t("Teste: sem SASRT+", "Test: without SASRT+"), "noaddon");
         ScrollView sv = new ScrollView(this);
         sv.addView(box);
         setContentView(sv);
@@ -591,7 +649,7 @@ public class LauncherActivity extends Activity {
 MANIFEST = '''<?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android" package="gg.gdgohan.saart"
     android:versionCode="1" android:versionName="0.1">
-    <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="34"/>
+    <uses-sdk android:minSdkVersion="21" android:targetSdkVersion="34"/>
     <uses-permission android:name="android.permission.VIBRATE"/>
     <uses-feature android:glEsVersion="0x00020000" android:required="true"/>
     <application android:label="SASRT GdGohan Edition" android:hasCode="true" android:icon="@mipmap/ic_launcher" android:isGame="true"
@@ -621,7 +679,7 @@ if(ANDROID)
   add_library(saart SHARED platform/android/android_main.cpp platform/common/game_app.cpp
     platform/common/zip_extract.cpp ${GLUE}/android_native_app_glue.c)
   target_include_directories(saart PRIVATE platform/common ${GLUE})
-  target_link_libraries(saart PRIVATE runtime android log EGL GLESv2 aaudio dl z)
+  target_link_libraries(saart PRIVATE runtime android log EGL GLESv2 dl z)
   target_link_options(saart PRIVATE -u ANativeActivity_onCreate -Wl,-z,max-page-size=16384)
   set_target_properties(runtime platform_desktop lifted PROPERTIES POSITION_INDEPENDENT_CODE ON)
   target_compile_options(lifted PRIVATE -g0)
