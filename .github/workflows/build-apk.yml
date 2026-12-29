@@ -79,6 +79,9 @@ jobs:
           JAR=$(ls $ANDROID_HOME/platforms/*/android.jar | sort -V | tail -1)
           mkdir -p out/lib/arm64-v8a
           cp build-android/libsaart.so out/lib/arm64-v8a/
+          # ANGLE opcional: libEGL_angle.so e libGLESv2_angle.so na release privada
+          GH_TOKEN=${{ secrets.GH_PAT }} gh release download assets --repo GdGohan/private-assets \
+            --pattern 'lib*_angle.so' --dir out/lib/arm64-v8a || echo "APK sem ANGLE"
           $ANDROID_NDK_LATEST_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip --strip-debug out/lib/arm64-v8a/libsaart.so
 
           # ícone do seu game.apk (reserva: own_icon.png do repositório)
