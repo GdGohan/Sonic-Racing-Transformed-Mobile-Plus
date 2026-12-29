@@ -285,11 +285,34 @@ EGLContext create_context(EGLDisplay d, EGLConfig c, EGLContext share, const EGL
     const EGLint a[] = {EGL_CONTEXT_CLIENT_VERSION, g_es, EGL_NONE};
     return eglCreateContext(d, c, share, a);
 }
+bool g_angle = false;  // ANGLE (GLES sobre Vulkan) em vez do driver do aparelho
 void* get_proc(const char* name) {
     if (!std::strcmp(name, "eglCreateContext")) return (void*)&create_context;
-    static void* libs[] = {dlopen("libEGL.so", RTLD_NOW), dlopen("libGLESv3.so", RTLD_NOW), dlopen("libGLESv2.so", RTLD_NOW)};
+    static void* libs[3];
+    static bool loaded = false;
+    if (!loaded) {
+        loaded = true;
+        if (g_angle) {
+            libs[0] = dlopen("libEGL_angle.so", RTLD_NOW | RTLD_LOCAL);
+            libs[1] = dlopen("libGLESv2_angle.so", RTLD_NOW | RTLD_LOCAL);
+            if (!libs[0] || !libs[1]) {
+                fprintf(stderr, "[angle] nao carregou (%s): usando o OpenGL ES do aparelho\n", dlerror());
+                g_angle = false;
+                libs[0] = libs[1] = nullptr;
+            } else fprintf(stderr, "[angle] carregado\n");
+        }
+        if (!g_angle) {
+            libs[0] = dlopen("libEGL.so", RTLD_NOW);
+            libs[1] = dlopen("libGLESv3.so", RTLD_NOW);
+            libs[2] = dlopen("libGLESv2.so", RTLD_NOW);
+        }
+    }
     for (void* l : libs)
         if (l) if (void* p = dlsym(l, name)) return p;
+    if (g_angle) {
+        auto gpa = (void* (*)(const char*))dlsym(libs[0], "eglGetProcAddress");
+        return gpa ? gpa(name) : nullptr;
+    }
     return (void*)eglGetProcAddress(name);
 }
 int probe_es() {
@@ -432,6 +455,8 @@ void android_main(android_app* state) {
                      cfg.ssao = cfg.shadows = cfg.bloom = cfg.motion_blur = 0; }
     fprintf(stderr, "OpenGL ES %d, %dx%d\n", g_es, cfg.width, cfg.height);
 
+    g_angle = access((base + "/angle").c_str(), F_OK) == 0;
+    if (g_angle) setenv("ANGLE_DEFAULT_PLATFORM", "vulkan", 1);
     static guest::GlPlatform gl;
     gl.get_proc = get_proc;
     gl.native_display = (void*)EGL_DEFAULT_DISPLAY;
@@ -607,6 +632,7 @@ public class LauncherActivity extends Activity {
         toggle(box, t("Teste: sem efeitos gráficos", "Test: no graphics effects"), "compat");
         toggle(box, t("Teste: sem SASRT+", "Test: without SASRT+"), "noaddon");
         toggle(box, t("Forçar OpenGL ES 2.0", "Force OpenGL ES 2.0"), "es2");
+        toggle(box, t("Usar ANGLE (Vulkan)", "Use ANGLE (Vulkan)"), "angle");
         Button log = new Button(this);
         log.setText(t("Copiar log", "Copy log"));
         log.setOnClickListener(v -> copyLog());
