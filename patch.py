@@ -172,6 +172,27 @@ double saved(const char* k, double def) {
 void apply_config(guest::HostConfig& c) {
     // valores fixos iguais aos do front end iOS
     c.ui_fit = true;
+    // bloco fixo do front end iOS (platform/ios/ios_app.mm)
+    c.gpu_profile = 4;
+    c.aniso = 16, c.aniso_force = 16;
+    c.shadow_cache = true, c.slope_share = true;
+    c.dbg_glint = true, c.dbg_vertex_alpha = true, c.dbg_live_lights = true, c.dbg_vita_tonemap = true;
+    c.tonemap_bias = 1.3f, c.tonemap_vibrance = 0.0f, c.tone_saturation = 1.1f;
+    c.highlight_strength = 0.25f, c.light_gain = 2.0f, c.shadow_strength = 0.7f, c.shadow_near = 45.0f;
+    c.paint_reflect = 2.0f, c.fov_scale = (float)saved("fov_scale", 1.3);
+    c.menu_light = 1.5f, c.menu_shine = 6.0f, c.object_light = 0.8f;
+    c.pvs_sector_culling = true, c.dbg_track_specular = true, c.dbg_water13 = true;
+    c.hud_park_cull = true, c.bridge_reveal = true, c.colour_grading = true, c.blue_shift = true, c.heat_response = true;
+    c.shade_tint = 1.0f, c.normal_maps = true, c.sun_lit = true, c.normal_flip = false;
+    c.haze = true, c.haze_level = 0.5f, c.haze_amount = 0.4f;
+    c.shadow_far_trim = false, c.shadow_trim_dist = 250.0f, c.shadow_soft_mul = 1.6f;
+    c.contact_shade = true, c.contact_strength = 0.9f;
+    c.pc_water = true, c.water_swells = 1.0f, c.wave_size = 3.0f, c.wave_strength = 2.0f, c.water_sparkle = 0.5f;
+    c.water_flow_rot = 0, c.water_waves = 2.0f, c.expert_speed = 1.25f;
+    c.motion_blur = 0;
+    c.bloom_strength = (float)saved("bloom_strength", 0.5);
+    c.radial_blur_reach = 1.0f;
+    c.fsr_sharpness = (float)saved("fsr_sharpness", 1.0);
     c.ssao_pc = true, c.ssao_scale = 2, c.ssao_radius = 2.0f, c.ssao_strength = 1.5f, c.ssao_strength_base = 0.749f;
     c.haze_strength = 1.0f, c.shadow_ambient = 0.25f, c.point_light_gain = 1.0f, c.kart_sun = 0.3f;
     c.normal_strength = 0.5f, c.tone_contrast = 1.0f;
@@ -338,7 +359,9 @@ void android_main(android_app* state) {
     load_settings();
     apply_config(cfg);
     A::set_text_rasterizer(rasterize);
-    if (access((base + "/compat").c_str(), F_OK) == 0) {
+    const bool es2 = access((base + "/es2").c_str(), F_OK) == 0;
+    if (es2) g_es = 2;
+    if (es2 || access((base + "/compat").c_str(), F_OK) == 0) {
         // modo de teste: sem os efeitos do port, e todo erro GL vai para o log
         cfg.sun_lit = cfg.sun_only = cfg.pc_water = cfg.normal_maps = cfg.haze = cfg.contact_shade = false;
         cfg.fsr = cfg.blue_shift = cfg.colour_grading = cfg.radial_blur = cfg.dbg_vita_tonemap = false;
@@ -495,6 +518,7 @@ public class LauncherActivity extends Activity {
     File original() { return new File(getExternalFilesDir(null), "original"); }
     File apk() { return new File(original(), "game.apk"); }
     File addon() { return new File(original(), "SAARTplus.zip"); }
+    File tune() { return new File(original(), "SAARTplus_tune.zip"); }
     boolean hasObb() {
         String[] l = new File(original(), "obb").list();
         if (l != null) for (String n : l) if (n.toLowerCase(Locale.ROOT).endsWith(".obb")) return true;
@@ -510,8 +534,9 @@ public class LauncherActivity extends Activity {
         status.setTextSize(16);
         box.addView(status);
         String[] names = {t("Selecionar APK", "Pick APK"), t("Selecionar OBB", "Pick OBB"),
-                          t("Selecionar SASRT+.zip (opcional)", "Pick SASRT+.zip (optional)")};
-        for (int i = 0; i < 3; i++) {
+                          t("Selecionar SASRT+.zip (opcional)", "Pick SASRT+.zip (optional)"),
+                          t("Selecionar SASRT+_tune.zip (se tiver)", "Pick SASRT+_tune.zip (if any)")};
+        for (int i = 0; i < names.length; i++) {
             final int code = i + 1;
             picks[i] = new Button(this);
             picks[i].setText(names[i]);
@@ -529,6 +554,11 @@ public class LauncherActivity extends Activity {
         box.addView(play);
         toggle(box, t("Teste: sem efeitos gráficos", "Test: no graphics effects"), "compat");
         toggle(box, t("Teste: sem SASRT+", "Test: without SASRT+"), "noaddon");
+        toggle(box, t("Forçar OpenGL ES 2.0", "Force OpenGL ES 2.0"), "es2");
+        Button log = new Button(this);
+        log.setText(t("Copiar log", "Copy log"));
+        log.setOnClickListener(v -> copyLog());
+        box.addView(log);
         ScrollView sv = new ScrollView(this);
         sv.addView(box);
         setContentView(sv);
@@ -538,6 +568,20 @@ public class LauncherActivity extends Activity {
     @Override protected void onResume() {
         super.onResume();
         refresh(null);
+    }
+
+    /** Ultimos 60 KB do log.txt na area de transferencia. */
+    void copyLog() {
+        try (java.io.RandomAccessFile f = new java.io.RandomAccessFile(new File(getExternalFilesDir(null), "log.txt"), "r")) {
+            byte[] b = new byte[(int) Math.min(f.length(), 60000)];
+            f.seek(f.length() - b.length);
+            f.readFully(b);
+            android.content.ClipboardManager cm = (android.content.ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
+            cm.setPrimaryClip(android.content.ClipData.newPlainText("log", new String(b, "UTF-8")));
+            refresh(t("Log copiado.", "Log copied."));
+        } catch (Exception e) {
+            refresh(t("Sem log: ", "No log: ") + e.getMessage());
+        }
     }
 
     void refresh(String msg) {
@@ -609,6 +653,11 @@ public class LauncherActivity extends Activity {
 
             File dest = apk();
             if (code == ADDON) dest = addon();
+            if (code == 4) dest = tune();
+            // zip unico ja traz os ajustes: um tune antigo teria prioridade sobre ele
+            if (code == ADDON) try (ZipFile z = new ZipFile(tmp)) {
+                if (z.getEntry("data/hd/saartplus/tune_build.txt") != null) tune().delete();
+            }
             if (code == OBB) {
                 File[] old = obbDir.listFiles();
                 if (old != null) for (File f : old) f.delete();
