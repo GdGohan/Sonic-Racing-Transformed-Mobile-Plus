@@ -79,7 +79,7 @@ jobs:
           JAR=$(ls $ANDROID_HOME/platforms/*/android.jar | sort -V | tail -1)
           mkdir -p out/lib/arm64-v8a
           cp build-android/libsaart.so out/lib/arm64-v8a/
-          $ANDROID_NDK_LATEST_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip out/lib/arm64-v8a/libsaart.so
+          $ANDROID_NDK_LATEST_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip --strip-debug out/lib/arm64-v8a/libsaart.so
 
           # ícone do seu game.apk (reserva: own_icon.png do repositório)
           mkdir -p out/res/mipmap-xxxhdpi out/assets out/classes out/dex
