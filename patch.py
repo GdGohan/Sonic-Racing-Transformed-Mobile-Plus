@@ -452,7 +452,7 @@ public class LauncherActivity extends Activity {
     static final String LIB = "lib/armeabi-v7a/libASN_App_Android_10_Unity.so";
     static volatile boolean busy;
     TextView status;
-    final Button[] picks = new Button[3];
+    final Button[] picks = new Button[4];
     Button play;
 
     /** Texto do jogo: 4 bytes (largura, altura) + mascara de cobertura. */
