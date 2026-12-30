@@ -544,7 +544,7 @@ void android_main(android_app* state) {
         cfg.sun_lit = cfg.sun_only = cfg.pc_water = cfg.normal_maps = cfg.haze = cfg.contact_shade = false;
         cfg.colour_grading = cfg.radial_blur = cfg.port_shaders = cfg.bloom_pc = false;
         cfg.shadows = cfg.ssao = cfg.bloom = cfg.hdr = 0;
-        cfg.render_scale = 0.5f, cfg.race_fps = 30.0f, cfg.aa_mode = 1.0f, cfg.fsr = true;
+        cfg.render_scale = 0.5f, cfg.race_fps = 30.0f, cfg.aa_mode = 0.0f, cfg.fsr = false;
         cfg.foliage = cfg.kart_sun = 0.0f;
         cfg.paint_reflect = 1.0f, cfg.gpu_profile = 1;
         fprintf(stderr, "[teste] modo leve\n");
@@ -1418,3 +1418,115 @@ edit("runtime/overrides.cpp", "        uint32_t n = std::min(ld32(c->r[0] + kMen
             host_log("[charselect] sem SASRT+: " + std::to_string(all) + " espacos, " + std::to_string(n) + " mantidos\n");
         }
 ''')
+
+# ---- teste de shaders e resolucao dentro do jogo ----
+_JV = _J  # LauncherActivity.java
+edit(_M, "void android_main(android_app* state) {", r'''namespace guest { void gl_set_frame_hook(void (*hook)(uint64_t)); void gl_set_ssao(int mode); }
+
+std::string g_live_file;
+
+// boot = true: aplica tudo; durante o jogo so o que muda sem recompilar shader
+void live_apply(bool boot) {
+    std::map<std::string, float> v;
+    { std::ifstream f(g_live_file); std::string k; float x; while (f >> k >> x) v[k] = x; }
+    auto g = [&](const char* k, float d) { auto i = v.find(k); return i == v.end() ? d : i->second; };
+    auto& c = guest::host_config();
+    c.radial_blur = g("blur", 0) != 0;
+    c.colour_grading = g("grading", 0) != 0;
+    c.foliage = g("foliage", 0);
+    c.light_debug = g("luz", 0);
+    guest::gl_set_ssao((int)g("ssao", 0));
+    if (!boot) return;
+    c.ssao = (int)g("ssao", 0);
+    c.render_scale = g("escala", 0.5f);
+    c.aa_mode = g("aa", 0);
+    c.fsr = g("fsr", 0) != 0;
+    c.bloom = c.bloom_pc = g("bloom", 0) != 0;
+    c.shadows = g("sombras", 0) != 0;
+    c.sun_only = !c.shadows;
+    c.sun_lit = c.port_shaders = g("luzport", 1) != 0;
+    c.normal_maps = g("relevo", 0) != 0;
+    c.haze = g("neblina", 0) != 0;
+    c.pc_water = g("agua", 0) != 0;
+}
+
+void live_frame(uint64_t n) {
+    static std::string last;
+    if (n % 30) return;
+    std::ifstream f(g_live_file);
+    std::string now((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+    if (now == last) return;
+    last = now;
+    live_apply(false);
+    fprintf(stderr, "[teste-vivo] frame %llu:\n%s", (unsigned long long)n, now.c_str());
+}
+
+void android_main(android_app* state) {''')
+edit(_M, r'    fprintf(stderr, "OpenGL ES %d, %dx%d\n", g_es, cfg.width, cfg.height);', r'''    if (g_es != 2 && access((base + "/livetest").c_str(), F_OK) == 0) {
+        g_live_file = base + "/livetest.txt";
+        live_apply(true);
+        cfg.save_value = nullptr;  // o teste nao grava por cima das suas opcoes
+        guest::gl_set_frame_hook(live_frame);
+    }
+    fprintf(stderr, "OpenGL ES %d, %dx%d\n", g_es, cfg.width, cfg.height);''')
+_t = (root / _M).read_text()
+(root / _M).write_text("#include <map>\n#include <fstream>\n#include <iterator>\n" + _t)
+
+edit(_JV, "if (focus) immersive();  // volta a esconder depois de um dialogo ou de um deslize\n        }\n", r'''if (focus) immersive();  // volta a esconder depois de um dialogo ou de um deslize
+            if (focus && panel == null && new java.io.File(getExternalFilesDir(null), "livetest").exists()) testPanel();
+        }
+
+        private android.widget.PopupWindow panel;
+        // {chave, nome, precisa reabrir, valores...}; o primeiro valor e o minimo
+        private static final String[][] TESTS = {
+            {"blur", "Borrão", "0", "0", "1"}, {"grading", "Correção de cor", "0", "0", "1"},
+            {"foliage", "Vegetação", "0", "0", "1"}, {"luz", "Luz: 0 normal, 23 sem sol, 11 sem neblina", "0", "0", "23", "11"},
+            {"ssao", "Oclusão (AO)", "0", "0", "1"}, {"escala", "Resolução", "1", "0.5", "0.6", "0.7", "0.9", "0.3", "0.4"},
+            {"aa", "Anti-aliasing (1 FXAA, 5 TAA)", "1", "0", "1", "5"}, {"fsr", "FSR", "1", "0", "1"},
+            {"bloom", "Bloom", "1", "0", "1"}, {"sombras", "Sombras", "1", "0", "1"},
+            {"luzport", "Luz do port", "1", "1", "0"}, {"relevo", "Relevo", "1", "0", "1"},
+            {"neblina", "Neblina", "1", "0", "1"}, {"agua", "Água PC", "1", "0", "1"},
+        };
+
+        private void testPanel() {
+            final java.io.File file = new java.io.File(getExternalFilesDir(null), "livetest.txt");
+            final java.util.Properties p = new java.util.Properties();
+            try (java.io.FileReader r = new java.io.FileReader(file)) { p.load(r); } catch (Exception e) { /* primeira vez */ }
+            final android.widget.LinearLayout list = new android.widget.LinearLayout(this);
+            list.setOrientation(android.widget.LinearLayout.VERTICAL);
+            for (final String[] t : TESTS) {
+                final android.widget.Button b = new android.widget.Button(this);
+                final String name = t[1] + (t[2].equals("1") ? " (reabrir)" : "") + ": ";
+                b.setAllCaps(false);
+                b.setText(name + p.getProperty(t[0], t[3]));
+                b.setOnClickListener(x -> {
+                    int i = java.util.Arrays.asList(t).indexOf(p.getProperty(t[0], t[3]));
+                    String next = t[i < 3 || i + 1 >= t.length ? 3 : i + 1];
+                    p.setProperty(t[0], next);
+                    b.setText(name + next);
+                    try (java.io.FileWriter w = new java.io.FileWriter(file)) {
+                        for (String k : p.stringPropertyNames()) w.write(k + " " + p.getProperty(k) + "\n");
+                    } catch (Exception e) { android.util.Log.e("saart", "livetest", e); }
+                });
+                list.addView(b);
+            }
+            final android.widget.ScrollView scroll = new android.widget.ScrollView(this);
+            scroll.addView(list);
+            scroll.setBackgroundColor(0xC0000000);
+            scroll.setVisibility(android.view.View.GONE);
+            android.widget.Button open = new android.widget.Button(this);
+            open.setText("TESTE");
+            android.widget.LinearLayout root = new android.widget.LinearLayout(this);
+            root.setOrientation(android.widget.LinearLayout.VERTICAL);
+            root.addView(open);
+            root.addView(scroll);
+            panel = new android.widget.PopupWindow(root, -2, -2, false);
+            open.setOnClickListener(x -> {
+                boolean show = scroll.getVisibility() != android.view.View.VISIBLE;
+                scroll.setVisibility(show ? android.view.View.VISIBLE : android.view.View.GONE);
+                panel.update(-2, show ? getWindow().getDecorView().getHeight() * 4 / 5 : -2);
+            });
+            panel.showAtLocation(getWindow().getDecorView(), android.view.Gravity.TOP | android.view.Gravity.RIGHT, 0, 0);
+        }
+''')
+edit(_JV, 'toggle(box, t("Mostrar FPS", "Show FPS"), "showfps");', 'toggle(box, t("Mostrar FPS", "Show FPS"), "showfps");\n        toggle(box, t("Testar shaders e resolução no jogo", "In-game shader and resolution test"), "livetest");')
