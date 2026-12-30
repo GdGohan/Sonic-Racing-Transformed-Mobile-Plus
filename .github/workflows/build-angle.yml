@@ -22,18 +22,21 @@ jobs:
           s = open(p).read()
           old = "void *OpenLibVulkan()\n{\n"
           assert old in s, "o ANGLE mudou: OpenLibVulkan nao encontrado"
-          s = s.replace(old, old + """    if (const char *env = getenv("SAART_LIBVULKAN_HANDLE"))
+          s = s.replace(old, old + """#pragma clang diagnostic push
+          #pragma clang diagnostic ignored "-Weverything"
+              if (const char *env = getenv("SAART_LIBVULKAN_HANDLE"))
               {
                   void *handle = nullptr;
                   if (sscanf(env, "%p", &handle) == 1 && handle)
                       return handle;
               }
+          #pragma clang diagnostic pop
           """)
           s = s.replace('#include "common/system_utils.h"', '#include <cstdio>\n#include <cstdlib>\n#include "common/system_utils.h"')
           open(p, "w").write(s)
           PY
           gn gen out/a --args='target_os="android" target_cpu="arm64" is_debug=false is_component_build=false angle_enable_vulkan=true angle_libs_suffix="_angle" symbol_level=0'
-          autoninja -C out/a libEGL libGLESv2
+          autoninja -C out/a libEGL libGLESv2 || { echo "===== ERRO COMPLETO ====="; cat out/a/siso_output; exit 1; }
       - uses: actions/upload-artifact@v4
         with:
           name: angle-arm64
