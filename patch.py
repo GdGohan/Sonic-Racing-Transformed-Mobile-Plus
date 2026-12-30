@@ -281,13 +281,13 @@ void apply_config(guest::HostConfig& c) {
 }
 
 // O jogo pede contexto ES 2; tenta ES 3 (efeitos do port) e cai para ES 2.
+decltype(&eglCreateContext) g_create_context = nullptr;
 EGLContext create_context(EGLDisplay d, EGLConfig c, EGLContext share, const EGLint*) {
     const EGLint a[] = {EGL_CONTEXT_CLIENT_VERSION, g_es, EGL_NONE};
-    return eglCreateContext(d, c, share, a);
+    return g_create_context(d, c, share, a);
 }
 bool g_angle = false;  // ANGLE (GLES sobre Vulkan) em vez do driver do aparelho
 void* get_proc(const char* name) {
-    if (!std::strcmp(name, "eglCreateContext")) return (void*)&create_context;
     static void* libs[3];
     static bool loaded = false;
     if (!loaded) {
@@ -306,6 +306,10 @@ void* get_proc(const char* name) {
             libs[1] = dlopen("libGLESv3.so", RTLD_NOW);
             libs[2] = dlopen("libGLESv2.so", RTLD_NOW);
         }
+    }
+    if (!std::strcmp(name, "eglCreateContext")) {
+        g_create_context = (decltype(&eglCreateContext))dlsym(libs[0], name);
+        return (void*)&create_context;
     }
     for (void* l : libs)
         if (l) if (void* p = dlsym(l, name)) return p;
@@ -451,6 +455,7 @@ void android_main(android_app* state) {
         cfg.addon_file.clear();
         fprintf(stderr, "[teste] sem SASRT+\n");
     }
+    if (!cfg.addon_file.empty() && access(cfg.addon_file.c_str(), F_OK) != 0) cfg.addon_file.clear();
     if (g_es == 2) { cfg.save_value = nullptr; cfg.aa_mode = 0.0f; cfg.fsr = false; cfg.sun_lit = false; cfg.pc_water = false; cfg.normal_maps = false;
                      cfg.ssao = cfg.shadows = cfg.bloom = cfg.motion_blur = 0; }
     fprintf(stderr, "OpenGL ES %d, %dx%d\n", g_es, cfg.width, cfg.height);
@@ -780,7 +785,9 @@ MANIFEST = '''<?xml version="1.0" encoding="utf-8"?>
     <uses-permission android:name="android.permission.VIBRATE"/>
     <uses-feature android:glEsVersion="0x00020000" android:required="true"/>
     <application android:label="SASRT GdGohan Edition" android:hasCode="true" android:icon="@mipmap/ic_launcher" android:isGame="true"
+        android:allowAudioPlaybackCapture="true" android:maxAspectRatio="4.0"
         android:extractNativeLibs="true">
+        <meta-data android:name="android.max_aspect" android:value="4.0"/>
         <activity android:name=".LauncherActivity" android:exported="true"
             android:configChanges="orientation|screenSize|screenLayout|keyboard|keyboardHidden|navigation|uiMode"
             android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
@@ -852,6 +859,10 @@ edit(GL, "        P d, s;\n        { std::lock_guard<std::mutex> lk(g_mu); d = h
          "        if (c->r[1] == g_win_handle) swap_window();\n        P d, s;\n        { std::lock_guard<std::mutex> lk(g_mu); d = host_of(c, c->r[0]); s = host_of(c, c->r[1]); }\n        uint64_t n")
 edit(GL, "void gl_set_platform(const GlPlatform& p_in) {",
      "void gl_replace_window(void* window) { g_next_window = window; }\n\nvoid gl_set_platform(const GlPlatform& p_in) {")
+
+# sem o SASRT+ nao existem as planilhas do Mobile Tour: rodar o setup so uma vez
+edit("runtime/mobile_tour.cpp", "    const uint32_t lr = c->r[14];\n    fn_004e3e84_orig(c);\n",
+     "    const uint32_t lr = c->r[14];\n    if (host_config().addon_file.empty()) { fn_004e3e84_orig(c); return; }\n    fn_004e3e84_orig(c);\n")
 
 write("platform/android/android_main.cpp", MAIN)
 write("platform/android/AndroidManifest.xml", MANIFEST)
