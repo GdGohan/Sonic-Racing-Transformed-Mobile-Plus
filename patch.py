@@ -1532,22 +1532,28 @@ edit(_JV, "if (focus) immersive();  // volta a esconder depois de um dialogo ou 
 edit(_JV, 'toggle(box, t("Mostrar FPS", "Show FPS"), "showfps");', 'toggle(box, t("Mostrar FPS", "Show FPS"), "showfps");\n        toggle(box, t("Testar shaders e resolução no jogo", "In-game shader and resolution test"), "livetest");')
 
 # ---- luz leve (modos de otimizacao) + pagina de graficos no launcher ----
-edit("runtime/host_config.h", "    bool port_shaders = true;\n", "    bool port_shaders = true;\n    bool lite_light = false;  // sol + ceu sem lampadas, GI, normal map nem derivadas\n")
+edit("runtime/host_config.h", "    bool port_shaders = true;\n", "    bool port_shaders = true;\n    bool lite_light = false;  // sol + ceu + GI por vertice, sem lampadas nem normal map\n    float lite_gain = 1.0f;  // intensidade da luz leve\n")
 
 _LITE = r'''varying mediump vec3 saart_vs;
+varying mediump float saart_vg;
+varying mediump float saart_zv;
 lowp vec4 saart_lmf(lowp vec4 v) {
   saart_lm = v.xyz;
   if (saart_sun.w < 0.5) return v;
   if (saart_sun.w > 2.5) { saart_sf = 0.0; return v; }
   if (saart_sun.w > 1.5) { saart_sf = saart_sun.x * smoothstep(0.2, 0.45, max(v.r, max(v.g, v.b))); return v; }
   mediump float m = max(v.r, max(v.g, v.b));
-  mediump float b = smoothstep(0.1, 0.45, m);
-  mediump vec3 s = saart_vs * b;
-  mediump vec3 l = saart_sky * (0.5 + 0.5 * b) + s;
-  l = min(l, max(saart_lit, vec3(0.5))) + max(l - max(saart_lit, vec3(0.5)), vec3(0.0)) * 0.3;
-  if (saart_sun.w > 1.001) { mediump float ow = smoothstep(saart_sun.w - 1.0, saart_sun.w - 0.85, m); l = mix(v.rgb, l, ow); s *= ow; }
+  mediump vec3 s = saart_vs * smoothstep(0.1, 0.45, m);
+  mediump vec3 sky = saart_sky * saart_vg;
+  if (saart_aoc > 0.0) { mediump float ref = max(max(saart_sky.r, max(saart_sky.g, saart_sky.b)), 0.15); sky *= mix(1.0, clamp((m - 0.098) / (ref - 0.098), 0.0, 1.0), saart_aoc); }
+  mediump vec3 l = sky + s;
+  if (saart_lit.r + saart_lit.g + saart_lit.b > 0.0) l = min(l, saart_lit) + max(l - saart_lit, vec3(0.0)) * 0.3;
+  mediump float top = max(saart_lit.r, max(saart_lit.g, saart_lit.b));
+  if (top > 0.6) { mediump float k = 0.6 / top; l *= k; s *= k; }
+  if (saart_sun.w > 1.001) { mediump float ow = smoothstep(saart_sun.w - 1.0, saart_sun.w - 0.85, m); l = mix(v.rgb * (saart_bake > 0.0 ? saart_bake : 1.0), l, ow); s *= ow; }
+  if (saart_zv > 0.01) { l = v.rgb * saart_zv; s = vec3(0.0); }
   saart_sf = dot(s, vec3(0.3, 0.59, 0.11)) / max(dot(l, vec3(0.3, 0.59, 0.11)), 0.001);
-  return vec4(min(l, vec3(1.9)), v.a);
+  return vec4(min(l * SAART_GANHO, vec3(1.9)), v.a);
 }
 '''
 _A = '    if (out.find("GL_OES_standard_derivatives") == std::string::npos) {\n        size_t ver'
@@ -1556,6 +1562,8 @@ edit(GL, _A, '''    if (host_config().lite_light) {
         const size_t a = out.find("lowp vec4 saart_lmf(lowp vec4 v) {\\n"), b = out.find(tail);
         if (a != std::string::npos && b != std::string::npos && a < b)
             out.replace(a, b + tail.size() - a, R"LITE(''' + _LITE + ''')LITE");
+        const size_t gn = out.find("SAART_GANHO");
+        if (gn != std::string::npos) out.replace(gn, 11, std::to_string(host_config().lite_gain));
     }
 ''' + _A)
 edit(GL, "std::string patch_kart_lights_fs(const std::string& src) {\n",
@@ -1564,8 +1572,16 @@ edit(GL, "std::string patch_kart_lights_fs(const std::string& src) {\n",
 # luz por vertice
 edit(GL, "                      (facecam && out.find(\"uniform mediump float saart_sfx;\") == std::string::npos ? \"uniform mediump float saart_sfx;\\n\" : \"\"));\n",
      "                      (facecam && out.find(\"uniform mediump float saart_sfx;\") == std::string::npos ? \"uniform mediump float saart_sfx;\\n\" : \"\"));\n" + r'''    if (host_config().lite_light) {
-        out.insert(out.rfind("gl_Position ="), "mediump float saart_n2 = dot(saart_wn, saart_wn);\n  saart_vs = saart_sun.xyz * (saart_n2 > 1e-4 ? max(dot(saart_wn * inversesqrt(saart_n2), saart_sund), 0.0) : 0.7);\n  ");
-        out.insert(out.rfind("void main ()"), "uniform mediump vec4 saart_sun;\nuniform highp vec3 saart_sund;\nvarying mediump vec3 saart_vs;\n");
+        const bool gi = out.find("saart_gion") == std::string::npos;
+        std::string body = "mediump float saart_n2 = dot(saart_wn, saart_wn);\n  highp vec3 saart_nn = saart_n2 > 1e-4 ? saart_wn * inversesqrt(saart_n2) : vec3(0.0, 1.0, 0.0);\n"
+            "  saart_vs = saart_sun.xyz * (saart_n2 > 1e-4 ? max(dot(saart_nn, saart_sund), 0.0) : 0.7);\n  saart_vg = 1.0;\n";
+        if (gi) body += "  if (saart_gion > 0.5 && saart_gidim.w != 0.0) saart_vg = saart_gie(saart_wp, saart_nn);\n";
+        body += "  saart_zv = 0.0;\n  for (int i = 0; i < 6; i++) {\n    if (float(i) >= saart_zn) break;\n"
+            "    if (all(greaterThanEqual(saart_wp, saart_zmin[i].xyz)) && all(lessThanEqual(saart_wp, saart_zmax[i].xyz))) { saart_zv = max(saart_zmin[i].w, 0.0); break; }\n  }\n  ";
+        out.insert(out.rfind("gl_Position ="), body);
+        out.insert(out.rfind("void main ()"), std::string(gi ? kGiDecl : "") +
+            "uniform mediump vec4 saart_sun;\nuniform highp vec3 saart_sund;\nuniform highp vec4 saart_zmin[6];\nuniform highp vec4 saart_zmax[6];\nuniform mediump float saart_zn;\n"
+            "varying mediump vec3 saart_vs;\nvarying mediump float saart_vg;\nvarying mediump float saart_zv;\n");
     }
 ''')
 # brilho: o do jogo, por vertice, so com a forca reduzida (uma multiplicacao)
@@ -1595,6 +1611,7 @@ edit(_M, _P, r'''    if (std::ifstream gf{base + "/graphics.txt"}) {
         cfg.race_fps = g("fps", 60);
         cfg.sun_lit = cfg.port_shaders = sasrt && luz > 0;
         cfg.lite_light = luz == 1;
+        cfg.lite_gain = g("forca", 1.0f);
         cfg.shadows = sasrt && luz == 2 && sombra > 0;
         cfg.sun_only = cfg.sun_lit && !cfg.shadows;
         cfg.shadow_quality = (float)(sombra > 0 ? sombra : 1);
@@ -1612,7 +1629,7 @@ edit(_M, _P, r'''    if (std::ifstream gf{base + "/graphics.txt"}) {
         cfg.paint_reflect = cfg.lite_light ? 1.0f : 2.0f;
         cfg.kart_sun = full ? 0.3f : 0.0f;
         cfg.foliage = g("vegetacao", 1);
-        cfg.hdr = 0;
+        cfg.hdr = full ? 1 : 0;  // a luz PC passa de 1: precisa do alvo HDR (como no iOS)
         cfg.save_value = nullptr;  // quem manda e a pagina do launcher
         fprintf(stderr, "[graficos] graphics.txt aplicado (luz %d, escala %.2f)\n", luz, cfg.render_scale);
     }
@@ -1626,6 +1643,7 @@ edit(_J, '    static int rotation(Activity a) {', r'''    // {chave, nome pt, no
         {"escala", "Resolução", "Resolution", "0.4:40%|0.5:50%|0.6:60%|0.7:70%|0.85:85%|1:100%"},
         {"fps", "FPS", "FPS", "30:30|40:40|60:60"},
         {"luz", "Iluminação (SASRT+)", "Lighting (SASRT+)", "0:Jogo / Game|1:Leve / Light|2:PC"},
+        {"forca", "Intensidade da luz leve", "Light strength (Light mode)", "0.55:55%|0.7:70%|0.85:85%|1:100%"},
         {"sombras", "Sombras (só luz PC)", "Shadows (PC light only)", "0:Off|1:1|2:2|3:3"},
         {"ao", "Oclusão (AO)", "Ambient occlusion", "0:Off|1:1|2:2"},
         {"aa", "Anti-aliasing", "Anti-aliasing", "0:Off|1:FXAA|5:TAA"},
@@ -1638,11 +1656,11 @@ edit(_J, '    static int rotation(Activity a) {', r'''    // {chave, nome pt, no
     };
     // mesma ordem de GFX
     static final String[][] PRESETS = {
-        {"0.4", "30", "0", "0", "0", "0", "0", "0", "0", "0", "0", "0"},
-        {"0.5", "60", "1", "0", "0", "0", "0", "0", "0", "0", "0", "0"},
-        {"0.7", "60", "1", "0", "0", "1", "0", "0", "0", "0", "0", "1"},
-        {"0.85", "60", "2", "1", "1", "1", "1", "0", "1", "1", "0", "1"},
-        {"1", "60", "2", "3", "2", "5", "1", "1", "1", "1", "1", "1"},
+        {"0.4", "30", "0", "1", "0", "0", "0", "0", "0", "0", "0", "0", "0"},
+        {"0.5", "60", "1", "1", "0", "0", "0", "0", "0", "0", "0", "0", "0"},
+        {"0.7", "60", "1", "1", "0", "0", "1", "0", "0", "0", "0", "0", "1"},
+        {"0.85", "60", "2", "1", "1", "1", "1", "1", "0", "1", "1", "0", "1"},
+        {"1", "60", "2", "1", "3", "2", "5", "1", "1", "1", "1", "1", "1"},
     };
 
     void graphics() {
@@ -1703,6 +1721,54 @@ edit(_J, '    static int rotation(Activity a) {', r'''    // {chave, nome pt, no
         String[] o = options.split("\\|");
         for (int j = 0; j < o.length; j++)
             if (Float.parseFloat(o[j].split(":")[0]) == Float.parseFloat(value)) s.setSelection(j);
+    }
+
+    static int rotation(Activity a) {''')
+
+# ---- proporcao da tela: cheia, 16:9 ou 4:3 ----
+edit(_J, "immersive();  // antes de a janela existir, para o jogo ja nascer no tamanho final\n",
+     "immersive();  // antes de a janela existir, para o jogo ja nascer no tamanho final\n            aspect();\n")
+edit(_J, "        private void immersive() {", r'''        private void aspect() {
+            int mode = readAspect(this);
+            if (mode == 0) return;
+            android.graphics.Point p = new android.graphics.Point();
+            getWindowManager().getDefaultDisplay().getRealSize(p);
+            int sw = Math.max(p.x, p.y), sh = Math.min(p.x, p.y);
+            float r = mode == 1 ? 16f / 9f : 4f / 3f;
+            int h = sh, w = Math.round(h * r);
+            if (w > sw) { w = sw; h = Math.round(w / r); }
+            getWindow().addFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND);
+            WindowManager.LayoutParams lp = getWindow().getAttributes();
+            lp.dimAmount = 1f;  // barras pretas
+            lp.gravity = android.view.Gravity.CENTER;
+            lp.width = w;
+            lp.height = h;
+            getWindow().setAttributes(lp);
+        }
+
+        private void immersive() {''')
+edit(_J, '        box.addView(gfx);\n', '''        box.addView(gfx);
+        final Button asp = new Button(this);
+        final String[] shapes = {t("Tela: cheia", "Screen: fullscreen"), t("Tela: 16:9", "Screen: 16:9"), t("Tela: 4:3", "Screen: 4:3")};
+        asp.setText(shapes[readAspect(this)]);
+        asp.setOnClickListener(v -> {
+            int next = (readAspect(this) + 1) % 3;
+            try (java.io.FileWriter w = new java.io.FileWriter(new File(getExternalFilesDir(null), "aspect"))) {
+                w.write(Integer.toString(next));
+                asp.setText(shapes[next]);
+            } catch (IOException e) {
+                status.setText(e.getMessage());
+            }
+        });
+        box.addView(asp);
+''')
+edit(_J, '    static int rotation(Activity a) {', '''    static int readAspect(Context c) {
+        try (java.io.FileReader r = new java.io.FileReader(new File(c.getExternalFilesDir(null), "aspect"))) {
+            int v = r.read() - '0';
+            return v == 1 || v == 2 ? v : 0;
+        } catch (IOException e) {
+            return 0;
+        }
     }
 
     static int rotation(Activity a) {''')
