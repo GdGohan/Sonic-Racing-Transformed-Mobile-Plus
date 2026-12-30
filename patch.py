@@ -22,6 +22,8 @@ MAIN = r'''// Front end Android (NativeActivity) - GdGohan Edition
 #include <EGL/egl.h>
 #include <EGL/eglext.h>
 #include <adrenotools/driver.h>
+#include <vulkan/vulkan.h>
+#include <sys/resource.h>
 #include <string>
 #include <android/log.h>
 #include <android/sensor.h>
@@ -154,6 +156,7 @@ struct Sink : guest::AudioSink {
     guest::AudioSinkStats stats() const override { return st; }
 };
 std::unique_ptr<guest::AudioSink> make_sink(int rate, int ch, int bits, std::string* err) {
+    setpriority(PRIO_PROCESS, 0, -16);  // thread de audio: prioridade de audio do Android
     JNIEnv* e = env();
     jobject t = bits == 16 ? e->CallStaticObjectMethod(g_java, e->GetStaticMethodID(g_java, "audio", "(II)Landroid/media/AudioTrack;"), rate, ch) : nullptr;
     if (e->ExceptionCheck() || !t) { e->ExceptionClear(); *err = "AudioTrack falhou"; return nullptr; }
@@ -283,6 +286,26 @@ void apply_config(guest::HostConfig& c) {
 }
 
 // O jogo pede contexto ES 2; tenta ES 3 (efeitos do port) e cai para ES 2.
+// o driver aceita esta GPU? cria uma instancia Vulkan 1.1 e procura um dispositivo
+bool driver_works(void* vk) {
+    auto gipa = (PFN_vkGetInstanceProcAddr)dlsym(vk, "vkGetInstanceProcAddr");
+    if (!gipa) return false;
+    auto create = (PFN_vkCreateInstance)gipa(VK_NULL_HANDLE, "vkCreateInstance");
+    if (!create) return false;
+    VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};
+    app.apiVersion = VK_MAKE_VERSION(1, 1, 0);
+    VkInstanceCreateInfo ci{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
+    ci.pApplicationInfo = &app;
+    VkInstance inst = VK_NULL_HANDLE;
+    const VkResult r = create(&ci, nullptr, &inst);
+    if (r != VK_SUCCESS) { fprintf(stderr, "[driver] vkCreateInstance = %d\n", (int)r); return false; }
+    auto devices = (PFN_vkEnumeratePhysicalDevices)gipa(inst, "vkEnumeratePhysicalDevices");
+    auto destroy = (PFN_vkDestroyInstance)gipa(inst, "vkDestroyInstance");
+    uint32_t n = 0;
+    const bool ok = devices && devices(inst, &n, nullptr) == VK_SUCCESS && n > 0;
+    if (destroy) destroy(inst, nullptr);
+    return ok;
+}
 // Driver Vulkan importado (Turnip / PanVK): o ANGLE recebe o libvulkan aberto pelo adrenotools
 void load_custom_driver(const std::string& internal) {
     const std::string dir = internal + "/driver/";
@@ -293,10 +316,17 @@ void load_custom_driver(const std::string& internal) {
     if (!dladdr((void*)&load_custom_driver, &d) || !d.dli_fname) return;
     std::string hooks = d.dli_fname;
     hooks.erase(hooks.rfind('/') + 1);
+    // o Turnip/Mesa escreve no log.txt o motivo de uma falha na inicializacao
+    setenv("MESA_LOG", "file", 1);
+    setenv("TU_DEBUG", "startup", 1);
     void* vk = adrenotools_open_libvulkan(RTLD_NOW, ADRENOTOOLS_DRIVER_CUSTOM, internal.c_str(), hooks.c_str(),
                                           dir.c_str(), name.c_str(), nullptr, nullptr);
     if (!vk) {
         fprintf(stderr, "[driver] %s nao abriu (exige Android 9+): usando o driver do aparelho\n", name.c_str());
+        return;
+    }
+    if (!driver_works(vk)) {
+        fprintf(stderr, "[driver] %s nao inicializou neste aparelho: usando o driver do aparelho\n", name.c_str());
         return;
     }
     char h[32];
@@ -322,7 +352,18 @@ void* get_proc(const char* name) {
                 fprintf(stderr, "[angle] nao carregou (%s): usando o OpenGL ES do aparelho\n", dlerror());
                 g_angle = false;
                 libs[0] = libs[1] = nullptr;
-            } else fprintf(stderr, "[angle] carregado\n");
+            } else {
+                // se o ANGLE nao inicializa, volta ao OpenGL ES do aparelho em vez de fechar
+                auto display = (decltype(&eglGetDisplay))dlsym(libs[0], "eglGetDisplay");
+                auto init = (decltype(&eglInitialize))dlsym(libs[0], "eglInitialize");
+                if (display && init && init(display(EGL_DEFAULT_DISPLAY), nullptr, nullptr)) {
+                    fprintf(stderr, "[angle] carregado\n");
+                } else {
+                    fprintf(stderr, "[angle] nao inicializou: usando o OpenGL ES do aparelho\n");
+                    g_angle = false;
+                    libs[0] = libs[1] = nullptr;
+                }
+            }
         }
         if (!g_angle) {
             libs[0] = dlopen("libEGL.so", RTLD_NOW);
@@ -573,6 +614,11 @@ public class LauncherActivity extends Activity {
         @Override
         protected void onCreate(android.os.Bundle state) {
             super.onCreate(state);
+            if (Build.VERSION.SDK_INT >= 28) {  // usa a area do recorte (notch / camera)
+                WindowManager.LayoutParams lp = getWindow().getAttributes();
+                lp.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES;
+                getWindow().setAttributes(lp);
+            }
             immersive();  // antes de a janela existir, para o jogo ja nascer no tamanho final
         }
 
@@ -633,7 +679,7 @@ public class LauncherActivity extends Activity {
         int mask = ch == 1 ? AudioFormat.CHANNEL_OUT_MONO : AudioFormat.CHANNEL_OUT_STEREO;
         int min = AudioTrack.getMinBufferSize(rate, mask, AudioFormat.ENCODING_PCM_16BIT);
         AudioTrack t = new AudioTrack(AudioManager.STREAM_MUSIC, rate, mask, AudioFormat.ENCODING_PCM_16BIT,
-                Math.max(min, 4096), AudioTrack.MODE_STREAM);
+                Math.max(min * 3, 16384), AudioTrack.MODE_STREAM);  // folga contra estalos
         t.play();
         return t;
     }
