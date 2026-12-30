@@ -16,6 +16,9 @@ jobs:
           git clone "$UPSTREAM" src
           git -C src checkout "$UPSTREAM_REF"
           python3 patch.py src
+          git clone https://github.com/bylaws/libadrenotools src/libadrenotools
+          git -C src/libadrenotools checkout 8fae8ce
+          git -C src/libadrenotools submodule update --init --recursive
 
       - name: Baixar APK original da release privada
         env:
@@ -68,7 +71,7 @@ jobs:
             -DCMAKE_TOOLCHAIN_FILE=$ANDROID_NDK_LATEST_HOME/build/cmake/android.toolchain.cmake \
             -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-21 -DANDROID_STL=c++_static \
             -DCMAKE_BUILD_TYPE=Release
-          cmake --build build-android --target saart -j 2
+          cmake --build build-android --target saart main_hook hook_impl -j 2
 
       - name: Empacotar e assinar
         working-directory: src
@@ -79,6 +82,7 @@ jobs:
           JAR=$(ls $ANDROID_HOME/platforms/*/android.jar | sort -V | tail -1)
           mkdir -p out/lib/arm64-v8a
           cp build-android/libsaart.so out/lib/arm64-v8a/
+          find build-android \( -name libmain_hook.so -o -name libhook_impl.so \) -exec cp {} out/lib/arm64-v8a/ \;
           # ANGLE opcional: libEGL_angle.so e libGLESv2_angle.so na release privada
           GH_TOKEN=${{ secrets.GH_PAT }} gh release download assets --repo GdGohan/private-assets \
             --pattern 'lib*_angle.so' --dir out/lib/arm64-v8a || echo "APK sem ANGLE"
