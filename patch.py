@@ -561,10 +561,6 @@ void android_main(android_app* state) {
         setenv("ANGLE_DEFAULT_PLATFORM", "vulkan", 1);
         load_custom_driver(state->activity->internalDataPath);
     }
-    if (access((base + "/audiodump").c_str(), F_OK) == 0) {
-        cfg.audio_dump = base + "/audio.wav";
-        fprintf(stderr, "[teste] gravando o audio em audio.wav\n");
-    }
     static guest::GlPlatform gl;
     gl.get_proc = get_proc;
     gl.native_display = (void*)EGL_DEFAULT_DISPLAY;
@@ -626,7 +622,6 @@ import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
-import java.security.MessageDigest;
 import java.util.Locale;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipFile;
@@ -664,11 +659,11 @@ public class LauncherActivity extends Activity {
         }
     }
 
-    static final int APK = 1, OBB = 2, ADDON = 3, DRIVER = 5, SAVE_WAV = 6;
+    static final int OBB = 2, ADDON = 3, DRIVER = 5;
     static final String LIB = "lib/armeabi-v7a/libASN_App_Android_10_Unity.so";
     static volatile boolean busy;
     TextView status;
-    final Button[] picks = new Button[4];
+    final Button[] picks = new Button[3];
     Button play;
 
     /** Texto do jogo: 4 bytes (largura, altura) + mascara de cobertura. */
@@ -715,6 +710,7 @@ public class LauncherActivity extends Activity {
         c.setChecked(f.exists());
         c.setOnCheckedChangeListener((v, on) -> {
             try {
+                f.getParentFile().mkdirs();
                 if (on) f.createNewFile(); else f.delete();
             } catch (IOException e) {
                 status.setText(e.getMessage());
@@ -749,11 +745,11 @@ public class LauncherActivity extends Activity {
         status = new TextView(this);
         status.setTextSize(16);
         box.addView(status);
-        String[] names = {t("Selecionar APK", "Pick APK"), t("Selecionar OBB", "Pick OBB"),
+        String[] names = {t("Selecionar OBB", "Pick OBB"),
                           t("Selecionar SASRT+.zip (opcional)", "Pick SASRT+.zip (optional)"),
                           t("Selecionar SASRT+_tune.zip (se tiver)", "Pick SASRT+_tune.zip (if any)")};
         for (int i = 0; i < names.length; i++) {
-            final int code = i + 1;
+            final int code = i + 2;
             picks[i] = new Button(this);
             picks[i].setText(names[i]);
             picks[i].setOnClickListener(v -> {
@@ -773,17 +769,8 @@ public class LauncherActivity extends Activity {
         toggle(box, t("Modo leve (aparelhos fracos)", "Light mode (slow devices)"), "lite");
         toggle(box, t("Forçar OpenGL ES 2.0", "Force OpenGL ES 2.0"), "es2");
         toggle(box, t("Usar ANGLE (Vulkan)", "Use ANGLE (Vulkan)"), "angle");
-        toggle(box, t("Teste: gravar áudio (cerca de 11 MB por minuto)", "Test: record audio (about 11 MB per minute)"), "audiodump");
-        Button wav = new Button(this);
-        wav.setText(t("Salvar áudio gravado", "Save recorded audio"));
-        wav.setOnClickListener(v -> {
-            Intent in = new Intent(Intent.ACTION_CREATE_DOCUMENT);
-            in.addCategory(Intent.CATEGORY_OPENABLE);
-            in.setType("audio/wav");
-            in.putExtra(Intent.EXTRA_TITLE, "audio.wav");
-            startActivityForResult(in, SAVE_WAV);
-        });
-        box.addView(wav);
+        toggle(box, t("99999 estrelas e moedas", "99999 stars and rings"), "userdata/cheat_99999");
+        toggle(box, t("Liberar tudo", "Unlock everything"), "userdata/cheat_unlock");
         Button drv = new Button(this);
         drv.setText(t("Importar driver Turnip/PanVK (.zip, modo ANGLE)", "Import Turnip/PanVK driver (.zip, ANGLE mode)"));
         drv.setOnClickListener(v -> {
@@ -807,7 +794,44 @@ public class LauncherActivity extends Activity {
         ScrollView sv = new ScrollView(this);
         sv.addView(box);
         setContentView(sv);
+        prepareGame();
         refresh(null);
+    }
+
+    /** Copia o jogo embutido (assets/game.pak) para original/game.apk na 1a vez e apos atualizar. */
+    void prepareGame() {
+        if (busy) return;
+        busy = true;
+        new Thread(() -> {
+            String err = null;
+            try {
+                String id;
+                try (java.io.BufferedReader r = new java.io.BufferedReader(new java.io.InputStreamReader(getAssets().open("game.id")))) {
+                    id = r.readLine();
+                }
+                File dir = original(), mark = new File(dir, "game.id");
+                if (!dir.isDirectory() && !dir.mkdirs()) throw new IOException("mkdir");
+                String have = null;
+                if (mark.isFile()) try (java.io.BufferedReader r = new java.io.BufferedReader(new java.io.FileReader(mark))) {
+                    have = r.readLine();
+                }
+                if (!apk().isFile() || !id.equals(have)) {
+                    File tmp = new File(dir, "game.part");
+                    try (InputStream in = getAssets().open("game.pak"); OutputStream out = new FileOutputStream(tmp)) {
+                        byte[] buf = new byte[1 << 20];
+                        for (int n; (n = in.read(buf)) > 0; ) out.write(buf, 0, n);
+                    }
+                    if (!tmp.renameTo(apk())) throw new IOException("rename");
+                    new File(dir, LIB).delete();  // o nativo extrai de novo
+                    try (OutputStream o = new FileOutputStream(mark)) { o.write(id.getBytes("UTF-8")); }
+                }
+            } catch (Exception e) {
+                err = t("Erro ao preparar o jogo: ", "Could not prepare the game: ") + e.getMessage();
+            }
+            final String m = err;
+            busy = false;
+            runOnUiThread(() -> refresh(m));
+        }).start();
     }
 
     @Override protected void onResume() {
@@ -831,7 +855,7 @@ public class LauncherActivity extends Activity {
 
     void refresh(String msg) {
         boolean a = apk().isFile(), o = hasObb(), z = addon().isFile();
-        status.setText("APK: " + (a ? "OK" : "-") + "\\nOBB: " + (o ? "OK" : "-") + "\\nSASRT+: " + (z ? "OK" : "-")
+        status.setText(t("Jogo: ", "Game: ") + (a && !busy ? "OK" : "...") + "\\nOBB: " + (o ? "OK" : "-") + "\\nSASRT+: " + (z ? "OK" : "-")
                 + "\\nDriver: " + (driverName() == null ? t("do aparelho", "system") : driverName())
                 + (msg == null ? "" : "\\n\\n" + msg));
         for (Button p : picks) p.setEnabled(!busy);
@@ -841,17 +865,6 @@ public class LauncherActivity extends Activity {
     @Override protected void onActivityResult(int code, int result, Intent data) {
         if (result != RESULT_OK || data == null || data.getData() == null || busy) return;
         Uri uri = data.getData();
-        if (code == SAVE_WAV) {
-            try (InputStream in = new java.io.FileInputStream(new File(getExternalFilesDir(null), "audio.wav"));
-                 OutputStream out = getContentResolver().openOutputStream(uri)) {
-                byte[] buf = new byte[1 << 16];
-                for (int n; (n = in.read(buf)) > 0; ) out.write(buf, 0, n);
-                refresh(t("Áudio salvo.", "Audio saved."));
-            } catch (Exception e) {
-                refresh(t("Sem gravação: ", "No recording: ") + e.getMessage());
-            }
-            return;
-        }
         busy = true;
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         refresh(t("Copiando... nao feche o app", "Copying... keep the app open"));
@@ -888,7 +901,7 @@ public class LauncherActivity extends Activity {
             importDriver(uri);
             return;
         }
-        String ext = code == APK ? ".apk" : code == OBB ? ".obb" : ".zip";
+        String ext = code == OBB ? ".obb" : ".zip";
         if (!name.toLowerCase(Locale.ROOT).endsWith(ext))
             throw new IOException(t("escolha um arquivo ", "pick a file ending in ") + ext);
         File obbDir = new File(original(), "obb");
@@ -911,11 +924,9 @@ public class LauncherActivity extends Activity {
                     }
                 }
             }
-            if (code == APK) checkApk(tmp);
-            else new ZipFile(tmp).close();  // OBB e add-on sao zips
+            new ZipFile(tmp).close();  // OBB e add-on sao zips
 
-            File dest = apk();
-            if (code == ADDON) dest = addon();
+            File dest = addon();
             if (code == 4) dest = tune();
             // zip unico ja traz os ajustes: um tune antigo teria prioridade sobre ele
             if (code == ADDON) try (ZipFile z = new ZipFile(tmp)) {
@@ -927,7 +938,6 @@ public class LauncherActivity extends Activity {
                 dest = new File(obbDir, new File(name).getName());
             }
             if (!tmp.renameTo(dest)) throw new IOException("rename");
-            if (code == APK) new File(original(), LIB).delete();  // o nativo extrai de novo
         } finally {
             tmp.delete();
         }
@@ -989,28 +999,6 @@ public class LauncherActivity extends Activity {
         }
     }
 
-    /** A biblioteca tem de ser a mesma usada na recompilacao. */
-    void checkApk(File f) throws Exception {
-        byte[] b = new byte[64];
-        try (InputStream in = getAssets().open("lib.sha256")) {
-            for (int off = 0, n; off < 64 && (n = in.read(b, off, 64 - off)) > 0; off += n) { }
-        }
-        String want = new String(b, "US-ASCII");
-        MessageDigest md = MessageDigest.getInstance("SHA-256");
-        try (ZipFile z = new ZipFile(f)) {
-            ZipEntry e = z.getEntry(LIB);
-            if (e == null) throw new IOException(t("APK sem a biblioteca armeabi-v7a do jogo", "APK has no armeabi-v7a game library"));
-            try (InputStream in = z.getInputStream(e)) {
-                byte[] buf = new byte[1 << 16];
-                for (int n; (n = in.read(buf)) > 0; ) md.update(buf, 0, n);
-            }
-        }
-        StringBuilder hex = new StringBuilder();
-        for (byte x : md.digest()) hex.append(String.format("%02x", x & 255));
-        if (!hex.toString().equals(want))
-            throw new IOException(t("APK de outra versao; use o mesmo do GAME_APK_URL",
-                                    "different version; use the same APK as GAME_APK_URL"));
-    }
 }
 '''
 
@@ -1160,6 +1148,68 @@ edit("runtime/gles_host.cpp", "            if (!sp.empty()) {\n                s
 edit("runtime/gles_host.cpp", "std::string pr = patch_paint_reflect_fs(patched.empty() ? src : patched);",
      "std::string pr = host_config().port_shaders ? patch_paint_reflect_fs(patched.empty() ? src : patched) : std::string();")
 
+# ---- 99999 estrelas/moedas e liberar tudo (aplicado quando o save carrega) ----
+MT = "runtime/mobile_tour.cpp"
+write("tools/cheat_syms.py", r'''import sys
+from elftools.elf.elffile import ELFFile
+
+with open(sys.argv[1], "rb") as f:
+    syms = [(s.name, s["st_value"]) for s in ELFFile(f).get_section_by_name(".dynsym").iter_symbols() if s["st_value"]]
+out = []
+for tag, want in (("STARS", "GetStarsAvailable"), ("RINGS", "GetRingsAvailable")):
+    found = [x for x in syms if want in x[0]]
+    if len(found) != 1:
+        print("candidatos:", [n for n, _ in syms if ("Star" in n or "Ring" in n) and ("Profile" in n or "Progress" in n)])
+        sys.exit(f"cheat_syms: {want}: {len(found)} simbolos")
+    name, addr = found[0]
+    print(name, hex(addr))
+    out.append(f"constexpr uint32_t kGet{tag} = {hex((addr & ~1) + 0x10000)};")
+    out.append(f"constexpr uint32_t kThis{tag} = {'0x654' if 'OtherProgress' in name else '0'};")
+open("runtime/cheat_syms.h", "w").write("#pragma once\\n#include <cstdint>\\n" + "\\n".join(out) + "\\n")
+''')
+edit(MT, '#include "host_config.h"', '#include <unistd.h>\n#include "cheat_syms.h"\n#include "host_config.h"')
+edit(MT, "void profile_load(CPUState* c) {", r'''bool cheat_on(const char* name) { return access((host_config().run_dir + "/" + name).c_str(), F_OK) == 0; }
+// leva o valor que o jogo mostra ate 99999: mede o efeito do campo no getter do proprio jogo (nao assume o formato)
+void set_currency(CPUState* c, uint32_t getter, uint32_t self, uint32_t field, const char* what) {
+    constexpr int32_t kWant = 99999, kStep = 2000;
+    const uint32_t raw = ld32(field);
+    const int32_t v0 = (int32_t)guest_invoke(c, getter, {self});
+    st32(field, raw + kStep);
+    const int32_t v1 = (int32_t)guest_invoke(c, getter, {self});
+    if (v1 == v0) {
+        st32(field, raw);
+        host_log(std::string("[cheat] ") + what + ": campo nao afeta o valor, nada mudado\n");
+        return;
+    }
+    st32(field, raw + (uint32_t)(int32_t)((int64_t)(kWant - v0) * kStep / (v1 - v0)));
+    host_log(std::string("[cheat] ") + what + " = " + std::to_string((int32_t)guest_invoke(c, getter, {self})) + "\n");
+}
+void apply_cheats(CPUState* c) {
+    const uint32_t prof = ld32(kProfile);
+    if (prof && cheat_on("cheat_99999")) {
+        set_currency(c, kGetSTARS, prof + kThisSTARS, prof + 0x654, "estrelas");
+        set_currency(c, kGetRINGS, prof + kThisRINGS, prof + 0x670, "moedas");
+    }
+    if (!cheat_on("cheat_unlock")) return;
+    static const char* const kRacers[] = {"tails", "knuckles", "amy", "aiai", "meemee", "beat", "bdjoe", "ulala", "alexkidd", "segabot",
+        "rou", "cre", "jet", "wav", "sto", "vec", "sil", "bla", "esp", "gum", "dragon", "pudding", "amigo", "nights", "reala",
+        "joemusashi", "vyse", "gilius", "wreckitralph", "shadow", "metalsonic", "eggman"};
+    for (const char* n : kRacers) {
+        const uint32_t h = sumohash(n), eco = guest_invoke(c, 0x00492c2c, {h});  // GetCharactersEconomyInfo
+        if (eco && ld32(eco + 4) == h) st8(eco + 9, 1), st8(eco + 0xc, 0);
+    }
+    for (uint32_t i = 0, n = ld32(kNumGPs); i < n && i < 10; ++i)
+        if (const uint32_t gp = ld32(kGPs + 4 * i)) st8(gp + 8, 1);
+    for (uint32_t i = 0, n = ld32(kNumEvents); i < n && i < kMaxEvents; ++i)
+        if (const uint32_t e = ld32(kEvents + 4 * i)) st8(e + 0x11c, 1);
+    for (const std::vector<uint32_t>* set : {&g_console.chapters, &g_mobile.chapters})
+        for (uint32_t ch : *set)
+            if (ch) st8(ch + 9, 1), st8(ch + 0xa, 1);
+    host_log("[cheat] tudo liberado\n");
+}
+void profile_load(CPUState* c) {''')
+edit(MT, "    set_rings_request(c);\n", "    set_rings_request(c);\n    apply_cheats(c);\n")
+edit(MT, "if (kTestUnlocked) return true;", 'if (kTestUnlocked || cheat_on("cheat_unlock")) return true;')
 write("platform/android/android_main.cpp", MAIN)
 write("platform/android/AndroidManifest.xml", MANIFEST)
 write("platform/android/java/gg/gdgohan/saart/LauncherActivity.java", JAVA)
