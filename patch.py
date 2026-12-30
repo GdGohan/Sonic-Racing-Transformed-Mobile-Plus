@@ -1808,3 +1808,204 @@ edit(_J, '    static int rotation(Activity a) {', '''    static int readAspect(C
     }
 
     static int rotation(Activity a) {''')
+
+# ---- apagar o save (com confirmacao e copia) e restaurar ----
+edit(_J, '        box.addView(imp);\n', r'''        box.addView(imp);
+        Button del = new Button(this);
+        del.setText(t("Apagar save", "Delete save"));
+        del.setOnClickListener(v -> new android.app.AlertDialog.Builder(this)
+                .setTitle(t("Apagar save?", "Delete save?"))
+                .setMessage(t("Feche o jogo antes. O progresso será apagado; uma cópia fica guardada para restaurar.",
+                              "Close the game first. Progress will be deleted; a copy is kept so you can restore it."))
+                .setNegativeButton(t("Cancelar", "Cancel"), null)
+                .setPositiveButton(t("Apagar", "Delete"), (d, w) -> deleteSave())
+                .show());
+        box.addView(del);
+        Button undo = new Button(this);
+        undo.setText(t("Restaurar save apagado", "Restore deleted save"));
+        undo.setOnClickListener(v -> {
+            File copy = new File(getExternalFilesDir(null), "save_deleted.zip");
+            if (busy) return;
+            if (!copy.isFile()) { refresh(t("Não há save apagado.", "No deleted save.")); return; }
+            try {
+                importSave(Uri.fromFile(copy));
+                refresh(t("Save restaurado.", "Save restored."));
+            } catch (IOException e) {
+                refresh(t("Erro: ", "Error: ") + e.getMessage());
+            }
+        });
+        box.addView(undo);
+''')
+edit(_J, '    File saveDir() {', r'''    /** Ha progresso no save? (as opcoes do port nao contam) */
+    static boolean hasProgress(File dir) {
+        File[] list = dir.listFiles();
+        if (list != null) for (File f : list) {
+            if (!isSave(f.getName()) || f.getName().equals("port_settings.txt")) continue;
+            if (f.isFile() || hasProgress(f)) return true;
+        }
+        return false;
+    }
+
+    static void deleteProgress(File dir) throws IOException {
+        File[] list = dir.listFiles();
+        if (list != null) for (File f : list) {
+            if (!isSave(f.getName()) || f.getName().equals("port_settings.txt")) continue;
+            if (f.isDirectory()) { deleteProgress(f); f.delete(); }
+            else if (!f.delete()) throw new IOException(f.getName());
+        }
+    }
+
+    void deleteSave() {
+        if (busy) return;
+        if (!hasProgress(saveDir())) { refresh(t("Não há save para apagar.", "No save to delete.")); return; }
+        try {
+            // so apaga depois de a copia ter sido gravada
+            writeSave(new FileOutputStream(new File(getExternalFilesDir(null), "save_deleted.zip")));
+            deleteProgress(saveDir());
+            refresh(t("Save apagado.", "Save deleted."));
+        } catch (IOException e) {
+            refresh(t("Erro: ", "Error: ") + e.getMessage());
+        }
+    }
+
+    File saveDir() {''')
+
+# ---- modo leve sem lampadas no chao (opcional): o laco some do shader na compilacao ----
+edit("runtime/host_config.h", "    bool port_shaders = true;\n", "    bool port_shaders = true;\n    bool lite_lamps = true;\n")
+edit(GL, "                sl = patch_kart_lights_fs(cur);\n", r'''                sl = patch_kart_lights_fs(cur);
+                if (host_config().lite_light && !host_config().lite_lamps)
+                    if (const size_t at = sl.find("a + saart_fl() + s;"); at != std::string::npos) sl.replace(at, 19, "a + s;");
+''')
+
+# ---- registro de FPS (opcional): acumula na memoria e grava uma linha a cada ~10 s ----
+edit(_M, "void android_main(android_app* state) {", r'''std::string g_fps_file;
+
+void frame_hook(uint64_t n) {
+    using clock = std::chrono::steady_clock;
+    static clock::time_point last;
+    static std::vector<float> ms;
+    static double total = 0, elapsed = 0;
+    const auto now = clock::now();
+    const float d = std::chrono::duration<float, std::milli>(now - last).count();
+    last = now;
+    if (d < 500.0f) ms.push_back(d), total += d;  // pausas e carregamentos ficam de fora
+    if (total >= 10000.0 && !ms.empty()) {
+        elapsed += total / 1000.0;
+        const size_t k = ms.size() * 99 / 100;
+        std::nth_element(ms.begin(), ms.begin() + k, ms.end());
+        if (FILE* f = fopen(g_fps_file.c_str(), "a")) {
+            fprintf(f, "%.0f,%.1f,%.1f\n", elapsed, ms.size() * 1000.0 / total, 1000.0f / ms[k]);
+            fclose(f);
+        }
+        ms.clear(), total = 0;
+    }
+    if (!g_live_file.empty()) live_frame(n);
+}
+
+void android_main(android_app* state) {''')
+edit(_M, _P, r'''    if (access((base + "/nolamps").c_str(), F_OK) == 0) cfg.lite_lamps = false;
+    if (access((base + "/fpslog").c_str(), F_OK) == 0) {
+        g_fps_file = base + "/fps.csv";
+        if (FILE* f = fopen(g_fps_file.c_str(), "w")) { fputs("segundos,fps_medio,fps_1_baixo\n", f); fclose(f); }
+        guest::gl_set_frame_hook(frame_hook);
+    }
+''' + _P)
+_t = (root / _M).read_text()
+if "#include <chrono>" not in _t:
+    (root / _M).write_text("#include <algorithm>\n#include <chrono>\n#include <cstdio>\n#include <vector>\n" + _t)
+
+# ---- as opcoes globais antigas viraram os niveis da pagina Graficos; deteccao de GPU ----
+edit(_J, '        toggle(box, t("Sem efeitos gráficos (mais rápido)", "No graphics effects (faster)"), "compat");\n',
+     r'''        migrateOldModes();
+        toggle(box, t("Modo leve: sem lâmpadas no chão (teste)", "Light mode: no floor lamps (test)"), "nolamps");
+        toggle(box, t("Gravar FPS em arquivo", "Record FPS to file"), "fpslog");
+        Button fps = new Button(this);
+        fps.setText(t("Copiar registro de FPS", "Copy FPS record"));
+        fps.setOnClickListener(v -> copyFile("fps.csv"));
+        box.addView(fps);
+''')
+edit(_J, '        toggle(box, t("Modo leve (aparelhos fracos)", "Light mode (slow devices)"), "lite");\n', '')
+edit(_J, 'log.setOnClickListener(v -> copyLog());', 'log.setOnClickListener(v -> copyFile("log.txt"));')
+edit(_J, 'void copyLog() {', 'void copyFile(String name) {')
+edit(_J, 'new File(getExternalFilesDir(null), "log.txt"), "r"', 'new File(getExternalFilesDir(null), name), "r"')
+edit(_J, 't("Log copiado.", "Log copied.")', 't("Copiado.", "Copied.")')
+edit(_J, '        prepareGame();\n        refresh(null);\n', '        prepareGame();\n        refresh(null);\n        offerProfile();\n')
+edit(_J, '        list.addView(save);\n', r'''        list.addView(save);
+        final int found = profileFor(gpuName());
+        Button detect = new Button(this);
+        detect.setText(t("Usar perfil da minha GPU: ", "Use my GPU's profile: ") + t(PRESETS[found][0], PRESETS[found][1]));
+        detect.setOnClickListener(v -> {
+            String[] values = PRESETS[found][2].split(" ");
+            for (int i = 0; i < rows.length; i++) pick(rows[i], GFX[i][3], values[i]);
+        });
+        list.addView(detect, 0);
+''')
+edit(_J, '    void graphics() {', r'''    /** GL_RENDERER do driver do aparelho, num contexto fora da tela. */
+    static String gpuName() {
+        android.opengl.EGLDisplay d = android.opengl.EGL14.eglGetDisplay(android.opengl.EGL14.EGL_DEFAULT_DISPLAY);
+        int[] version = new int[2], n = new int[1];
+        if (!android.opengl.EGL14.eglInitialize(d, version, 0, version, 1)) return "";
+        android.opengl.EGLConfig[] c = new android.opengl.EGLConfig[1];
+        int[] want = {android.opengl.EGL14.EGL_RENDERABLE_TYPE, android.opengl.EGL14.EGL_OPENGL_ES2_BIT,
+                android.opengl.EGL14.EGL_SURFACE_TYPE, android.opengl.EGL14.EGL_PBUFFER_BIT, android.opengl.EGL14.EGL_NONE};
+        if (!android.opengl.EGL14.eglChooseConfig(d, want, 0, c, 0, 1, n, 0) || n[0] == 0) return "";
+        android.opengl.EGLContext ctx = android.opengl.EGL14.eglCreateContext(d, c[0], android.opengl.EGL14.EGL_NO_CONTEXT,
+                new int[]{android.opengl.EGL14.EGL_CONTEXT_CLIENT_VERSION, 2, android.opengl.EGL14.EGL_NONE}, 0);
+        android.opengl.EGLSurface s = android.opengl.EGL14.eglCreatePbufferSurface(d, c[0],
+                new int[]{android.opengl.EGL14.EGL_WIDTH, 1, android.opengl.EGL14.EGL_HEIGHT, 1, android.opengl.EGL14.EGL_NONE}, 0);
+        String name = null;
+        if (android.opengl.EGL14.eglMakeCurrent(d, s, s, ctx))
+            name = android.opengl.GLES20.glGetString(android.opengl.GLES20.GL_RENDERER);
+        android.opengl.EGL14.eglMakeCurrent(d, android.opengl.EGL14.EGL_NO_SURFACE, android.opengl.EGL14.EGL_NO_SURFACE, android.opengl.EGL14.EGL_NO_CONTEXT);
+        android.opengl.EGL14.eglDestroySurface(d, s);
+        android.opengl.EGL14.eglDestroyContext(d, ctx);
+        return name == null ? "" : name;
+    }
+
+    /** Indice em PRESETS; GPU desconhecida = Medio. */
+    static int profileFor(String gpu) {
+        java.util.regex.Matcher m = java.util.regex.Pattern.compile("Adreno\\D*(\\d{3})").matcher(gpu);
+        if (m.find()) {
+            int n = Integer.parseInt(m.group(1));
+            return n >= 730 ? 5 : n >= 640 ? 6 : 7;
+        }
+        if (gpu.contains("Mali") || gpu.contains("Immortalis"))
+            return gpu.matches(".*(Immortalis|G7[1-9]\\d|G9\\d\\d|G1-).*") ? 8 : gpu.matches(".*(G57|G68|G6\\d\\d|G7[6-8]).*") ? 9 : 10;
+        if (gpu.contains("PowerVR") || gpu.contains("IMG"))
+            return gpu.matches(".*(DXT|CXT).*") ? 11 : gpu.matches(".*(BXM|BXE).*") ? 12 : 13;
+        return 2;
+    }
+
+    void writePreset(int k) {
+        String[] values = PRESETS[k][2].split(" ");
+        try (java.io.FileWriter w = new java.io.FileWriter(new File(getExternalFilesDir(null), "graphics.txt"))) {
+            for (int i = 0; i < GFX.length; i++) w.write(GFX[i][0] + " " + values[i] + "\n");
+        } catch (IOException e) {
+            status.setText(e.getMessage());
+        }
+    }
+
+    /** "Modo leve" e "Sem efeitos" marcados antes viram Minimo e Baixo. */
+    void migrateOldModes() {
+        File dir = getExternalFilesDir(null), lite = new File(dir, "lite"), compat = new File(dir, "compat");
+        if ((lite.exists() || compat.exists()) && !new File(dir, "graphics.txt").exists()) writePreset(lite.exists() ? 0 : 1);
+        lite.delete();
+        compat.delete();
+    }
+
+    /** Uma vez so, e nunca por cima de uma configuracao salva. */
+    void offerProfile() {
+        File dir = getExternalFilesDir(null), asked = new File(dir, "gpu_asked");
+        if (asked.exists() || new File(dir, "graphics.txt").exists()) return;
+        String gpu = gpuName();
+        final int k = profileFor(gpu);
+        try { asked.createNewFile(); } catch (IOException e) { return; }
+        new android.app.AlertDialog.Builder(this)
+                .setTitle("GPU: " + gpu)
+                .setMessage(t("Aplicar o perfil ", "Apply the profile ") + t(PRESETS[k][0], PRESETS[k][1]) + "?")
+                .setNegativeButton(t("Agora não", "Not now"), null)
+                .setPositiveButton(t("Aplicar", "Apply"), (d, w) -> writePreset(k))
+                .show();
+    }
+
+    void graphics() {''')
