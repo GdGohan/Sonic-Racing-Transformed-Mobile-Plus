@@ -1218,3 +1218,8 @@ if "# ---- Android (patch.py)" not in (root / "CMakeLists.txt").read_text():
     with open(root / "CMakeLists.txt", "a") as f:
         f.write(CMAKE)
 print("patch.py: ok")
+
+# modo leve / compativel: nenhum shader do port, so o fonte original do jogo (os efeitos ficam
+# desligados, entao os uniforms saart_* nunca sao definidos e algumas texturas saiam pretas)
+edit("runtime/gles_host.cpp", "        if (!patched.empty()) {\n            {\n                std::lock_guard<std::mutex> lk(g_mu);\n                g_unpatched_src[c->r[0]] = src;",
+     "        if (!host_config().port_shaders) {\n            patched.clear();\n            std::lock_guard<std::mutex> lk(g_mu);\n            g_spec_orig.erase(c->r[0]);\n        }\n        if (!patched.empty()) {\n            {\n                std::lock_guard<std::mutex> lk(g_mu);\n                g_unpatched_src[c->r[0]] = src;")
