@@ -36,6 +36,12 @@ jobs:
           cd src/original
           unzip -o game.apk lib/armeabi-v7a/libASN_App_Android_10_Unity.so
 
+          # pacote embutido no launcher: a lib e os assets, sem compressao (o jogo nao descompacta)
+          mkdir pak
+          unzip -q game.apk lib/armeabi-v7a/libASN_App_Android_10_Unity.so -d pak
+          unzip -q game.apk 'assets/*' -d pak || [ $? -eq 11 ]
+          (cd pak && zip -q -0 -X -r ../game.pak .)
+
       - uses: actions/setup-python@v5
         with: { python-version: '3.12' }
       - uses: actions/setup-java@v4
@@ -54,6 +60,7 @@ jobs:
         run: |
           mkdir -p analysis /tmp/gp /tmp/export
           python3 tools/data_tables.py
+          python3 tools/cheat_syms.py original/lib/armeabi-v7a/libASN_App_Android_10_Unity.so
           ../ghidra/support/analyzeHeadless /tmp/gp saart \
             -import original/lib/armeabi-v7a/libASN_App_Android_10_Unity.so \
             -scriptPath tools/ghidra -postScript ExportListing.java /tmp/export
@@ -96,15 +103,16 @@ jobs:
             if [ -n "$P" ]; then unzip -p original/game.apk "$P" > "$ICON"; else cp "$GITHUB_WORKSPACE/own_icon.png" "$ICON"; fi
           fi
 
-          # hash da lib recompilada: o launcher recusa APK de outra versão
-          sha256sum original/lib/armeabi-v7a/libASN_App_Android_10_Unity.so | cut -c1-64 | tr -d '\n' > out/assets/lib.sha256
+          # o jogo vai dentro do APK; game.id diz ao launcher quando copiar de novo
+          cp original/game.pak out/assets/game.pak
+          sha256sum original/game.pak | cut -c1-64 > out/assets/game.id
 
           javac -source 8 -target 8 -encoding UTF-8 -classpath "$JAR" -d out/classes \
             platform/android/java/gg/gdgohan/saart/LauncherActivity.java
           $BT/d8 --release --min-api 21 --lib "$JAR" --output out/dex $(find out/classes -name '*.class')
 
           $BT/aapt2 compile --dir out/res -o out/res.zip
-          $BT/aapt2 link -o out/base.apk --manifest platform/android/AndroidManifest.xml -I "$JAR" -A out/assets out/res.zip
+          $BT/aapt2 link -o out/base.apk --manifest platform/android/AndroidManifest.xml -I "$JAR" -0 pak -A out/assets out/res.zip
           (cd out && zip -r base.apk lib && zip -j base.apk dex/classes.dex)
           $BT/zipalign -f -P 16 4 out/base.apk out/aligned.apk
           if [ -n "$KEYSTORE_B64" ]; then
