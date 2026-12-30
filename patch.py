@@ -1619,7 +1619,13 @@ edit(_M, _P, r'''    if (std::ifstream gf{base + "/graphics.txt"}; gf && g_live_
         cfg.shadow_quality = (float)(sombra > 0 ? sombra : 1);
         cfg.ssao = ao > 0; cfg.ao_quarter = ao == 1;
         cfg.aa_mode = es3 ? g("aa", 1) : 0.0f;
-        cfg.fsr = false;
+        cfg.fsr = es3 && g("fsr", 0) != 0;
+        cfg.render_mp_cap = g("mp", cfg.render_mp_cap);
+        cfg.fov_scale = g("fov", cfg.fov_scale);
+        cfg.gpu_profile = (int)g("perfil", (float)cfg.gpu_profile);
+        const int aniso = (int)g("aniso", (float)cfg.aniso_force);
+        cfg.aniso = aniso, cfg.aniso_force = aniso > 1 ? aniso : 0;
+        cfg.colour_grading = es3 && g("grading", cfg.colour_grading ? 1.0f : 0.0f) != 0;
         cfg.bloom = es3 && g("bloom", 0) != 0; cfg.bloom_pc = cfg.bloom != 0;
         cfg.radial_blur = es3 && g("blur", 0) != 0;
         const bool full = es3 && sasrt && luz == 2;
@@ -1642,28 +1648,57 @@ edit(_J, '        toggle(box, t("Sem efeitos gráficos',
 
 edit(_J, '    static int rotation(Activity a) {', r'''    // {chave, nome pt, nome en, "valor:rotulo|..."}
     static final String[][] GFX = {
-        {"escala", "Resolução", "Resolution", "0.4:40%|0.5:50%|0.6:60%|0.7:70%|0.85:85%|1:100%"},
+        {"escala", "Resolução", "Resolution", "0.3:30%|0.4:40%|0.5:50%|0.6:60%|0.7:70%|0.85:85%|1:100%"},
+        {"mp", "Limite de pixels", "Pixel cap", "0.4:0.4 MP|0.65:0.65 MP|0.9:0.9 MP|1.2:1.2 MP|1.8:1.8 MP|2.2:2.2 MP|0:Off"},
         {"fps", "FPS", "FPS", "30:30|40:40|60:60"},
+        {"fov", "Campo de visão", "Field of view", "1:1.0x|1.1:1.1x|1.2:1.2x|1.3:1.3x"},
+        {"perfil", "Perfil de GPU do jogo", "Game GPU profile", "0:0|1:1|2:2|3:3|4:4"},
+        {"aniso", "Filtro anisotrópico", "Anisotropic filtering", "1:Off|2:2x|4:4x|8:8x|16:16x"},
+        {"vegetacao", "Vegetação", "Foliage", "0:Off|1:On"},
         {"luz", "Iluminação (SASRT+)", "Lighting (SASRT+)", "1:Leve / Light|2:PC"},
-        {"forca", "Intensidade da luz leve", "Light strength (Light mode)", "0.55:55%|0.7:70%|0.85:85%|1:100%"},
+        {"forca", "Intensidade da luz leve", "Light strength", "0.55:55%|0.7:70%|0.85:85%|1:100%"},
         {"sombras", "Sombras (só luz PC)", "Shadows (PC light only)", "0:Off|1:1|2:2|3:3"},
         {"ao", "Oclusão (AO)", "Ambient occlusion", "0:Off|1:1|2:2"},
-        {"aa", "Anti-aliasing", "Anti-aliasing", "0:Off|1:FXAA|5:TAA"},
-        {"bloom", "Brilho (bloom)", "Bloom", "0:Off|1:On"},
-        {"blur", "Borrão de velocidade", "Radial blur", "0:Off|1:On"},
-        {"agua", "Água do PC", "PC water", "0:Off|1:On"},
         {"relevo", "Relevo (só luz PC)", "Normal maps (PC light only)", "0:Off|1:On"},
         {"neblina", "Neblina (só luz PC)", "Haze (PC light only)", "0:Off|1:On"},
-        {"vegetacao", "Vegetação", "Foliage", "0:Off|1:On"},
+        {"aa", "Anti-aliasing", "Anti-aliasing", "0:Off|1:FXAA|5:TAA"},
+        {"fsr", "FSR (ampliação)", "FSR upscaling", "0:Off|1:On"},
+        {"bloom", "Brilho (bloom)", "Bloom", "0:Off|1:On"},
+        {"blur", "Borrão de velocidade", "Radial blur", "0:Off|1:On"},
+        {"grading", "Correção de cor", "Color grading", "0:Off|1:On"},
+        {"agua", "Água do PC", "PC water", "0:Off|1:On"},
     };
-    // mesma ordem de GFX
+    // {nome pt, nome en, valores na ordem de GFX}; os 5 primeiros sao niveis, o resto aparelhos
     static final String[][] PRESETS = {
-        {"0.4", "30", "1", "1", "0", "0", "0", "0", "0", "0", "0", "0", "0"},
-        {"0.5", "60", "1", "1", "0", "0", "0", "0", "0", "0", "0", "0", "0"},
-        {"0.7", "60", "1", "1", "0", "0", "1", "0", "0", "0", "0", "0", "1"},
-        {"0.85", "60", "2", "1", "1", "1", "1", "1", "0", "1", "1", "0", "1"},
-        {"1", "60", "2", "1", "3", "2", "5", "1", "1", "1", "1", "1", "1"},
+        {"Mínimo", "Minimum", "1 0.4 30 1 1 1 0 1 1 0 0 0 0 0 0 0 0 0 0"},
+        {"Baixo", "Low", "1 0.65 30 1.1 1 1 0 1 1 0 0 0 0 0 0 0 0 1 0"},
+        {"Médio", "Medium", "1 0.9 60 1.1 2 2 1 1 1 0 0 0 0 1 0 0 0 1 0"},
+        {"Alto", "High", "1 1.8 60 1.3 3 4 1 2 1 1 1 1 0 1 0 1 0 1 1"},
+        {"Máximo", "Maximum", "1 0 60 1.3 4 16 1 2 1 3 2 1 1 5 0 1 1 1 1"},
+        {"Adreno forte: SD 8 Gen 2 (740)", "Adreno high-end: SD 8 Gen 2 (740)", "1 2.2 60 1.3 4 8 1 2 1 2 1 1 1 5 0 1 0 1 1"},
+        {"Adreno médio: SD 778G (642L)", "Adreno mid-range: SD 778G (642L)", "1 0.9 60 1.1 2 4 1 1 1 0 0 0 0 1 0 0 0 1 0"},
+        {"Adreno fraco: SD 680 / A05s (610)", "Adreno low-end: SD 680 / A05s (610)", "1 0.9 30 1.1 1 2 1 1 1 0 0 0 0 0 0 0 0 1 0"},
+        {"Mali forte: Dimensity 9300 (G720 MC12)", "Mali high-end: Dimensity 9300 (G720 MC12)", "1 2.2 60 1.3 4 8 1 2 1 3 2 1 1 5 0 1 0 1 1"},
+        {"Mali médio: Dimensity 1080 (G68 MC4)", "Mali mid-range: Dimensity 1080 (G68 MC4)", "1 0.9 60 1.1 2 2 1 1 1 0 0 0 0 0 0 0 0 1 0"},
+        {"Mali fraco: Helio G85 (G52 MC2)", "Mali low-end: Helio G85 (G52 MC2)", "1 0.4 30 1 0 1 0 1 1 0 0 0 0 0 0 0 0 0 0"},
+        {"PowerVR forte: Tensor G5 (DXT-48-1536)", "PowerVR high-end: Tensor G5 (DXT-48-1536)", "1 1.8 60 1.2 4 8 1 2 1 1 1 1 0 1 0 1 0 1 1"},
+        {"PowerVR médio: Dimensity 930 (BXM-8-256)", "PowerVR mid-range: Dimensity 930 (BXM-8-256)", "1 0.65 30 1.1 1 2 0 1 1 0 0 0 0 0 0 0 0 1 0"},
+        {"PowerVR fraco: Helio G35 (GE8320)", "PowerVR low-end: Helio G35 (GE8320)", "1 0.4 30 1 0 1 0 1 0.85 0 0 0 0 0 0 0 0 0 0"},
     };
+    // {primeira chave da secao, nome pt, nome en}
+    static final String[][] SECTIONS = {
+        {"escala", "Tela e desempenho", "Screen and performance"}, {"perfil", "Geometria e texturas", "Geometry and textures"},
+        {"luz", "Iluminação e sombras", "Lighting and shadows"}, {"aa", "Efeitos", "Effects"},
+    };
+
+    void header(LinearLayout list, String text) {
+        TextView h = new TextView(this);
+        h.setText(text);
+        h.setTextSize(20);
+        h.setTypeface(null, android.graphics.Typeface.BOLD);
+        h.setPadding(0, 32, 0, 8);
+        list.addView(h);
+    }
 
     void graphics() {
         final File f = new File(getExternalFilesDir(null), "graphics.txt");
@@ -1674,18 +1709,17 @@ edit(_J, '    static int rotation(Activity a) {', r'''    // {chave, nome pt, no
         list.setOrientation(LinearLayout.VERTICAL);
         list.setPadding(48, 48, 48, 48);
         final android.widget.Spinner[] rows = new android.widget.Spinner[GFX.length];
-        String[] names = {t("Mínimo", "Minimum"), t("Baixo", "Low"), t("Médio", "Medium"), t("Alto", "High"), t("Máximo", "Maximum")};
-        LinearLayout bar = new LinearLayout(this);
-        bar.setOrientation(LinearLayout.VERTICAL);
-        for (int k = 0; k < names.length; k++) {
-            final int level = k;
+        for (int k = 0; k < PRESETS.length; k++) {
+            if (k == 0) header(list, t("Níveis", "Levels"));
+            if (k == 5) header(list, t("Perfis de aparelho (ponto de partida)", "Device profiles (starting point)"));
+            final String[] values = PRESETS[k][2].split(" ");
             Button b = new Button(this);
-            b.setText(names[k]);
-            b.setOnClickListener(v -> { for (int i = 0; i < rows.length; i++) pick(rows[i], GFX[i][3], PRESETS[level][i]); });
-            bar.addView(b);
+            b.setText(t(PRESETS[k][0], PRESETS[k][1]));
+            b.setOnClickListener(v -> { for (int i = 0; i < rows.length; i++) pick(rows[i], GFX[i][3], values[i]); });
+            list.addView(b);
         }
-        list.addView(bar);
         for (int i = 0; i < GFX.length; i++) {
+            for (String[] sec : SECTIONS) if (sec[0].equals(GFX[i][0])) header(list, t(sec[1], sec[2]));
             TextView label = new TextView(this);
             label.setText(t(GFX[i][1], GFX[i][2]));
             list.addView(label);
@@ -1694,7 +1728,7 @@ edit(_J, '    static int rotation(Activity a) {', r'''    // {chave, nome pt, no
             for (int j = 0; j < opts.length; j++) shown[j] = opts[j].substring(opts[j].indexOf(':') + 1);
             rows[i] = new android.widget.Spinner(this);
             rows[i].setAdapter(new android.widget.ArrayAdapter<String>(this, android.R.layout.simple_spinner_dropdown_item, shown));
-            pick(rows[i], GFX[i][3], p.getProperty(GFX[i][0], PRESETS[2][i]));
+            pick(rows[i], GFX[i][3], p.getProperty(GFX[i][0], PRESETS[2][2].split(" ")[i]));
             list.addView(rows[i]);
         }
         Button save = new Button(this);
