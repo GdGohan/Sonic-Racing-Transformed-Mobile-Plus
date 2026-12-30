@@ -261,7 +261,7 @@ void apply_config(guest::HostConfig& c) {
     c.normal_strength = 0.5f, c.tone_contrast = 1.0f;
     c.pc_falloff = true, c.auto_exposure = true, c.shadow_depth16 = false;
     // ajustaveis; sombras e AO comecam desligados (GPUs modestas)
-    const int shadow = (int)saved("shadow_level", 2), ao = (int)saved("ao_level", 1);
+    const int shadow = (int)saved("shadow_level", 0), ao = (int)saved("ao_level", 0);
     c.shadows = shadow > 0;
     c.sun_only = shadow <= 0;
     c.shadow_quality = (float)(shadow < 1 ? 1 : shadow);
@@ -272,7 +272,7 @@ void apply_config(guest::HostConfig& c) {
     c.render_scale = (float)saved("render_scale", 0.7);
     c.render_mp_cap = (float)saved("render_mp_cap", 1.2);
     c.race_fps = (float)saved("fps", 60);
-    c.aa_mode = (float)saved("aa_mode", 5);
+    c.aa_mode = (float)saved("aa_mode", 1);
     if (c.aa_mode > 5) c.aa_mode = 1;  // MetalFX nao existe no Android
     c.fsr = saved("fsr", 0) != 0;
     c.bloom = saved("bloom_pc", 1) != 0;
@@ -1530,3 +1530,179 @@ edit(_JV, "if (focus) immersive();  // volta a esconder depois de um dialogo ou 
         }
 ''')
 edit(_JV, 'toggle(box, t("Mostrar FPS", "Show FPS"), "showfps");', 'toggle(box, t("Mostrar FPS", "Show FPS"), "showfps");\n        toggle(box, t("Testar shaders e resolução no jogo", "In-game shader and resolution test"), "livetest");')
+
+# ---- luz leve (modos de otimizacao) + pagina de graficos no launcher ----
+edit("runtime/host_config.h", "    bool port_shaders = true;\n", "    bool port_shaders = true;\n    bool lite_light = false;  // sol + ceu sem lampadas, GI, normal map nem derivadas\n")
+
+_LITE = r'''varying mediump vec3 saart_vs;
+lowp vec4 saart_lmf(lowp vec4 v) {
+  saart_lm = v.xyz;
+  if (saart_sun.w < 0.5) return v;
+  if (saart_sun.w > 2.5) { saart_sf = 0.0; return v; }
+  if (saart_sun.w > 1.5) { saart_sf = saart_sun.x * smoothstep(0.2, 0.45, max(v.r, max(v.g, v.b))); return v; }
+  mediump float m = max(v.r, max(v.g, v.b));
+  mediump float b = smoothstep(0.1, 0.45, m);
+  mediump vec3 s = saart_vs * b;
+  mediump vec3 l = saart_sky * (0.5 + 0.5 * b) + s;
+  l = min(l, max(saart_lit, vec3(0.5))) + max(l - max(saart_lit, vec3(0.5)), vec3(0.0)) * 0.3;
+  if (saart_sun.w > 1.001) { mediump float ow = smoothstep(saart_sun.w - 1.0, saart_sun.w - 0.85, m); l = mix(v.rgb, l, ow); s *= ow; }
+  saart_sf = dot(s, vec3(0.3, 0.59, 0.11)) / max(dot(l, vec3(0.3, 0.59, 0.11)), 0.001);
+  return vec4(min(l, vec3(1.9)), v.a);
+}
+'''
+_A = '    if (out.find("GL_OES_standard_derivatives") == std::string::npos) {\n        size_t ver'
+edit(GL, _A, '''    if (host_config().lite_light) {
+        const std::string tail = "  return vec4(min(l, vec3(1.9)), v.a);\\n}\\n";
+        const size_t a = out.find("lowp vec4 saart_lmf(lowp vec4 v) {\\n"), b = out.find(tail);
+        if (a != std::string::npos && b != std::string::npos && a < b)
+            out.replace(a, b + tail.size() - a, R"LITE(''' + _LITE + ''')LITE");
+    }
+''' + _A)
+edit(GL, "std::string patch_kart_lights_fs(const std::string& src) {\n",
+     "std::string patch_kart_lights_fs(const std::string& src) {\n    if (host_config().lite_light) return \"\";\n")
+
+# luz por vertice
+edit(GL, "                      (facecam && out.find(\"uniform mediump float saart_sfx;\") == std::string::npos ? \"uniform mediump float saart_sfx;\\n\" : \"\"));\n",
+     "                      (facecam && out.find(\"uniform mediump float saart_sfx;\") == std::string::npos ? \"uniform mediump float saart_sfx;\\n\" : \"\"));\n" + r'''    if (host_config().lite_light) {
+        out.insert(out.rfind("gl_Position ="), "mediump float saart_n2 = dot(saart_wn, saart_wn);\n  saart_vs = saart_sun.xyz * (saart_n2 > 1e-4 ? max(dot(saart_wn * inversesqrt(saart_n2), saart_sund), 0.0) : 0.7);\n  ");
+        out.insert(out.rfind("void main ()"), "uniform mediump vec4 saart_sun;\nuniform highp vec3 saart_sund;\nvarying mediump vec3 saart_vs;\n");
+    }
+''')
+# brilho: o do jogo, por vertice, so com a forca reduzida (uma multiplicacao)
+edit(GL, "std::string patch_specular_vs(const std::string& src) {\n    if (!host_config().dbg_glint) return \"\";\n",
+     "std::string patch_specular_vs(const std::string& src) {\n    if (!host_config().dbg_glint || host_config().lite_light) return \"\";\n")
+edit(GL, "    if (src.find(\"varying mediump vec3 \" + m[1].str() + \";\") == std::string::npos) return \"\";\n",
+     "    if (src.find(\"varying mediump vec3 \" + m[1].str() + \";\") == std::string::npos) return \"\";\n" + r'''    if (host_config().lite_light)
+        return src.substr(0, (size_t)m.position(0)) + m[1].str() + " * 0.25 * " + factor + ")" + src.substr((size_t)(m.position(0) + m.length(0)));
+''')
+# reflexo: o do jogo, sem patch
+edit(GL, "std::string patch_paint_reflect_fs(const std::string& src) {\n",
+     "std::string patch_paint_reflect_fs(const std::string& src) {\n    if (host_config().lite_light) return \"\";\n")
+
+# modos de otimizacao: com SASRT+ usam a luz leve
+edit(_M, "        cfg.sun_lit = cfg.sun_only = cfg.port_shaders = sasrt;\n        if (sasrt) cfg.dbg_track_specular = true;\n",
+     "        cfg.sun_lit = cfg.sun_only = cfg.port_shaders = cfg.lite_light = sasrt;\n        if (sasrt) cfg.normal_maps = cfg.haze = cfg.dbg_live_lights = cfg.dbg_track_specular = false, cfg.kart_sun = 0.0f, cfg.dbg_glint = true, cfg.paint_reflect = 1.0f;\n")
+
+# graphics.txt (pagina Graficos) vale por cima de tudo
+_P = r'    fprintf(stderr, "OpenGL ES %d, %dx%d\n", g_es, cfg.width, cfg.height);'
+edit(_M, _P, r'''    if (std::ifstream gf{base + "/graphics.txt"}) {
+        std::map<std::string, float> v;
+        { std::string k; float x; while (gf >> k >> x) v[k] = x; }
+        auto g = [&](const char* k, float d) { auto i = v.find(k); return i == v.end() ? d : i->second; };
+        const bool es3 = g_es != 2, sasrt = !cfg.addon_file.empty();
+        const int luz = (int)g("luz", 1), sombra = es3 ? (int)g("sombras", 0) : 0, ao = es3 ? (int)g("ao", 0) : 0;
+        cfg.render_scale = g("escala", 0.7f);
+        cfg.race_fps = g("fps", 60);
+        cfg.sun_lit = cfg.port_shaders = sasrt && luz > 0;
+        cfg.lite_light = luz == 1;
+        cfg.shadows = sasrt && luz == 2 && sombra > 0;
+        cfg.sun_only = cfg.sun_lit && !cfg.shadows;
+        cfg.shadow_quality = (float)(sombra > 0 ? sombra : 1);
+        cfg.ssao = ao > 0; cfg.ao_quarter = ao == 1;
+        cfg.aa_mode = es3 ? g("aa", 1) : 0.0f;
+        cfg.fsr = false;
+        cfg.bloom = es3 && g("bloom", 0) != 0; cfg.bloom_pc = cfg.bloom != 0;
+        cfg.radial_blur = es3 && g("blur", 0) != 0;
+        const bool full = es3 && sasrt && luz == 2;
+        cfg.normal_maps = full && g("relevo", 0) != 0;
+        cfg.haze = full && g("neblina", 0) != 0;
+        cfg.pc_water = es3 && g("agua", 0) != 0;
+        cfg.contact_shade = cfg.dbg_live_lights = cfg.dbg_track_specular = full;
+        cfg.dbg_glint = cfg.sun_lit;
+        cfg.paint_reflect = cfg.lite_light ? 1.0f : 2.0f;
+        cfg.kart_sun = full ? 0.3f : 0.0f;
+        cfg.foliage = g("vegetacao", 1);
+        cfg.hdr = 0;
+        cfg.save_value = nullptr;  // quem manda e a pagina do launcher
+        fprintf(stderr, "[graficos] graphics.txt aplicado (luz %d, escala %.2f)\n", luz, cfg.render_scale);
+    }
+''' + _P)
+
+edit(_J, '        toggle(box, t("Sem efeitos gráficos',
+     '        Button gfx = new Button(this);\n        gfx.setText(t("Gráficos", "Graphics"));\n        gfx.setOnClickListener(v -> graphics());\n        box.addView(gfx);\n        toggle(box, t("Sem efeitos gráficos')
+
+edit(_J, '    static int rotation(Activity a) {', r'''    // {chave, nome pt, nome en, "valor:rotulo|..."}
+    static final String[][] GFX = {
+        {"escala", "Resolução", "Resolution", "0.4:40%|0.5:50%|0.6:60%|0.7:70%|0.85:85%|1:100%"},
+        {"fps", "FPS", "FPS", "30:30|40:40|60:60"},
+        {"luz", "Iluminação (SASRT+)", "Lighting (SASRT+)", "0:Jogo / Game|1:Leve / Light|2:PC"},
+        {"sombras", "Sombras (só luz PC)", "Shadows (PC light only)", "0:Off|1:1|2:2|3:3"},
+        {"ao", "Oclusão (AO)", "Ambient occlusion", "0:Off|1:1|2:2"},
+        {"aa", "Anti-aliasing", "Anti-aliasing", "0:Off|1:FXAA|5:TAA"},
+        {"bloom", "Brilho (bloom)", "Bloom", "0:Off|1:On"},
+        {"blur", "Borrão de velocidade", "Radial blur", "0:Off|1:On"},
+        {"agua", "Água do PC", "PC water", "0:Off|1:On"},
+        {"relevo", "Relevo (só luz PC)", "Normal maps (PC light only)", "0:Off|1:On"},
+        {"neblina", "Neblina (só luz PC)", "Haze (PC light only)", "0:Off|1:On"},
+        {"vegetacao", "Vegetação", "Foliage", "0:Off|1:On"},
+    };
+    // mesma ordem de GFX
+    static final String[][] PRESETS = {
+        {"0.4", "30", "0", "0", "0", "0", "0", "0", "0", "0", "0", "0"},
+        {"0.5", "60", "1", "0", "0", "0", "0", "0", "0", "0", "0", "0"},
+        {"0.7", "60", "1", "0", "0", "1", "0", "0", "0", "0", "0", "1"},
+        {"0.85", "60", "2", "1", "1", "1", "1", "0", "1", "1", "0", "1"},
+        {"1", "60", "2", "3", "2", "5", "1", "1", "1", "1", "1", "1"},
+    };
+
+    void graphics() {
+        final File f = new File(getExternalFilesDir(null), "graphics.txt");
+        final java.util.Properties p = new java.util.Properties();
+        try (java.io.FileReader r = new java.io.FileReader(f)) { p.load(r); } catch (IOException e) { /* primeira vez */ }
+        final android.app.Dialog d = new android.app.Dialog(this, android.R.style.Theme_DeviceDefault_NoActionBar);
+        LinearLayout list = new LinearLayout(this);
+        list.setOrientation(LinearLayout.VERTICAL);
+        list.setPadding(48, 48, 48, 48);
+        final android.widget.Spinner[] rows = new android.widget.Spinner[GFX.length];
+        String[] names = {t("Mínimo", "Minimum"), t("Baixo", "Low"), t("Médio", "Medium"), t("Alto", "High"), t("Máximo", "Maximum")};
+        LinearLayout bar = new LinearLayout(this);
+        bar.setOrientation(LinearLayout.VERTICAL);
+        for (int k = 0; k < names.length; k++) {
+            final int level = k;
+            Button b = new Button(this);
+            b.setText(names[k]);
+            b.setOnClickListener(v -> { for (int i = 0; i < rows.length; i++) pick(rows[i], GFX[i][3], PRESETS[level][i]); });
+            bar.addView(b);
+        }
+        list.addView(bar);
+        for (int i = 0; i < GFX.length; i++) {
+            TextView label = new TextView(this);
+            label.setText(t(GFX[i][1], GFX[i][2]));
+            list.addView(label);
+            String[] opts = GFX[i][3].split("\\|");
+            String[] shown = new String[opts.length];
+            for (int j = 0; j < opts.length; j++) shown[j] = opts[j].substring(opts[j].indexOf(':') + 1);
+            rows[i] = new android.widget.Spinner(this);
+            rows[i].setAdapter(new android.widget.ArrayAdapter<String>(this, android.R.layout.simple_spinner_dropdown_item, shown));
+            pick(rows[i], GFX[i][3], p.getProperty(GFX[i][0], PRESETS[2][i]));
+            list.addView(rows[i]);
+        }
+        Button save = new Button(this);
+        save.setText(t("Salvar", "Save"));
+        save.setOnClickListener(v -> {
+            try (java.io.FileWriter w = new java.io.FileWriter(f)) {
+                for (int i = 0; i < GFX.length; i++)
+                    w.write(GFX[i][0] + " " + GFX[i][3].split("\\|")[rows[i].getSelectedItemPosition()].split(":")[0] + "\n");
+                d.dismiss();
+            } catch (IOException e) {
+                status.setText(e.getMessage());
+            }
+        });
+        list.addView(save);
+        Button auto = new Button(this);
+        auto.setText(t("Automático (usar menu do jogo)", "Automatic (use in-game menu)"));
+        auto.setOnClickListener(v -> { f.delete(); d.dismiss(); });
+        list.addView(auto);
+        android.widget.ScrollView scroll = new android.widget.ScrollView(this);
+        scroll.addView(list);
+        d.setContentView(scroll);
+        d.show();
+    }
+
+    static void pick(android.widget.Spinner s, String options, String value) {
+        String[] o = options.split("\\|");
+        for (int j = 0; j < o.length; j++)
+            if (Float.parseFloat(o[j].split(":")[0]) == Float.parseFloat(value)) s.setSelection(j);
+    }
+
+    static int rotation(Activity a) {''')
