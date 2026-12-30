@@ -1369,3 +1369,36 @@ edit("platform/android/android_main.cpp", '    A::set_text_rasterizer(rasterize)
      '    A::set_text_rasterizer(rasterize);\n    if (access((base + "/showfps").c_str(), F_OK) == 0) cfg.show_fps = true;\n')
 _J = "platform/android/java/gg/gdgohan/saart/LauncherActivity.java"
 edit(_J, '        toggle(box, t("Forçar OpenGL ES 2.0"', '        toggle(box, t("Mostrar FPS", "Show FPS"), "showfps");\n        toggle(box, t("Forçar OpenGL ES 2.0"')
+
+# ---- "sem efeitos": corta so o que pesa; a iluminacao do port fica (a pista do SASRT+ depende dela) ----
+_M = "platform/android/android_main.cpp"
+_t = (root / _M).read_text()
+_a = _t.index("    if (es2 || access((base + \"/compat\").c_str(), F_OK) == 0) {")
+_b = _t.index("    if (access((base + \"/noaddon\")")
+edit(_M, _t[_a:_b], r"""    if (es2) {
+        cfg.sun_lit = cfg.sun_only = cfg.pc_water = cfg.normal_maps = cfg.haze = cfg.contact_shade = false;
+        cfg.fsr = cfg.blue_shift = cfg.colour_grading = cfg.radial_blur = cfg.dbg_vita_tonemap = false;
+        cfg.dbg_live_lights = cfg.dbg_glint = cfg.dbg_track_specular = false;
+        cfg.shadows = cfg.ssao = cfg.bloom = cfg.hdr = 0;
+        cfg.bloom_pc = false;
+        cfg.aa_mode = cfg.kart_sun = 0.0f;
+    } else if (access((base + "/compat").c_str(), F_OK) == 0) {
+        // como SOMBRAS DESLIGADAS no menu do jogo (sun_only), e sem os efeitos de tela
+        cfg.sun_only = true;
+        cfg.shadows = cfg.ssao = cfg.bloom = cfg.hdr = cfg.motion_blur = 0;
+        cfg.bloom_pc = cfg.radial_blur = cfg.contact_shade = cfg.pc_water = false;
+        cfg.aa_mode = 0.0f;
+        fprintf(stderr, "[teste] sem efeitos pesados\n");
+    }
+""")
+edit(_M, 'if (es2 || g_es == 2 || access((base + "/compat").c_str(), F_OK) == 0)', 'if (es2 || g_es == 2)')
+
+# ---- regra unica para as 3 opcoes: com SASRT+ a iluminacao do port fica; sem ele, a original do jogo ----
+edit(_M, r'    fprintf(stderr, "OpenGL ES %d, %dx%d\n", g_es, cfg.width, cfg.height);', r'''    if (g_es == 2 || access((base + "/compat").c_str(), F_OK) == 0 || access((base + "/lite").c_str(), F_OK) == 0) {
+        const bool sasrt = !cfg.addon_file.empty();
+        cfg.sun_lit = cfg.sun_only = cfg.port_shaders = sasrt;
+        if (sasrt) cfg.dbg_track_specular = true;
+        else cfg.normal_maps = cfg.haze = cfg.dbg_live_lights = cfg.dbg_glint = false, cfg.kart_sun = 0.0f;
+        fprintf(stderr, "[teste] iluminacao: %s\n", sasrt ? "port (SASRT+)" : "original do jogo");
+    }
+    fprintf(stderr, "OpenGL ES %d, %dx%d\n", g_es, cfg.width, cfg.height);''')
