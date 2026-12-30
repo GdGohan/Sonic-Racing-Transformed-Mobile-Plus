@@ -1165,7 +1165,7 @@ for tag, want in (("STARS", "GetStarsAvailable"), ("RINGS", "GetRingsAvailable")
     print(name, hex(addr))
     out.append(f"constexpr uint32_t kGet{tag} = {hex((addr & ~1) + 0x10000)};")
     out.append(f"constexpr uint32_t kThis{tag} = {'0x654' if 'OtherProgress' in name else '0'};")
-open("runtime/cheat_syms.h", "w").write("#pragma once\\n#include <cstdint>\\n" + "\\n".join(out) + "\\n")
+open("runtime/cheat_syms.h", "w").write("#pragma once\n#include <cstdint>\n" + "\n".join(out) + "\n")
 ''')
 edit(MT, '#include "host_config.h"', '#include <unistd.h>\n#include "cheat_syms.h"\n#include "host_config.h"')
 edit(MT, "void profile_load(CPUState* c) {", r'''bool cheat_on(const char* name) { return access((host_config().run_dir + "/" + name).c_str(), F_OK) == 0; }
