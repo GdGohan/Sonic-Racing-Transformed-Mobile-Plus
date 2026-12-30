@@ -1402,3 +1402,19 @@ edit(_M, r'    fprintf(stderr, "OpenGL ES %d, %dx%d\n", g_es, cfg.width, cfg.hei
         fprintf(stderr, "[teste] iluminacao: %s\n", sasrt ? "port (SASRT+)" : "original do jogo");
     }
     fprintf(stderr, "OpenGL ES %d, %dx%d\n", g_es, cfg.width, cfg.height);''')
+
+# ---- sem SASRT+: tira os espacos do fim da selecao que so repetem personagens ----
+edit("runtime/overrides.cpp", "        uint32_t n = std::min(ld32(c->r[0] + kMenuHelperTileCount), kCharSelectSlots);\n",
+     r'''        uint32_t n = std::min(ld32(c->r[0] + kMenuHelperTileCount), kCharSelectSlots);
+        if (host_config().addon_file.empty()) {
+            const uint32_t all = n;
+            auto repeated = [&](uint32_t i) {
+                for (uint32_t k = 0; k < i; ++k)
+                    if (ld32(images + 4 * k) == ld32(images + 4 * i)) return true;
+                return false;
+            };
+            while (n > 1 && repeated(n - 1)) --n;
+            if (n != all) st32(c->r[0] + kMenuHelperTileCount, n);
+            host_log("[charselect] sem SASRT+: " + std::to_string(all) + " espacos, " + std::to_string(n) + " mantidos\n");
+        }
+''')
