@@ -135,7 +135,8 @@ void java_init() {
 }
 struct Sink : guest::AudioSink {
     jobject track = nullptr;
-    jmethodID write_id = nullptr, release_id = nullptr;
+    jmethodID write_id = nullptr, release_id = nullptr, under_id = nullptr;
+    uint64_t next_report = 0;
     int bytes_per_frame = 4;
     guest::AudioSinkStats st;
     ~Sink() override {
@@ -151,6 +152,10 @@ struct Sink : guest::AudioSink {
         e->SetByteArrayRegion(a, 0, n, (const jbyte*)pcm);
         const int w = e->CallIntMethod(track, write_id, a, 0, n);
         e->DeleteLocalRef(a);
+        if (under_id && st.frames_written >= next_report) {  // ~a cada 5 s de som
+            next_report = st.frames_written + 240000;
+            fprintf(stderr, "[audio] bloco de %u frames, underruns do aparelho: %d\n", frames, e->CallIntMethod(track, under_id));
+        }
         return w >= 0;
     }
     guest::AudioSinkStats stats() const override { return st; }
@@ -166,6 +171,8 @@ std::unique_ptr<guest::AudioSink> make_sink(int rate, int ch, int bits, std::str
     jclass c = e->GetObjectClass(t);
     k->write_id = e->GetMethodID(c, "write", "([BII)I");
     k->release_id = e->GetMethodID(c, "release", "()V");
+    k->under_id = e->GetMethodID(c, "getUnderrunCount", "()I");  // Android 7+
+    if (e->ExceptionCheck()) { e->ExceptionClear(); k->under_id = nullptr; }
     e->DeleteLocalRef(c);
     e->DeleteLocalRef(t);
     return k;
@@ -287,7 +294,7 @@ void apply_config(guest::HostConfig& c) {
 
 // O jogo pede contexto ES 2; tenta ES 3 (efeitos do port) e cai para ES 2.
 // o driver aceita esta GPU? cria uma instancia Vulkan 1.1 e procura um dispositivo
-bool driver_works(void* vk) {
+bool driver_works(void* vk, uint32_t* version) {
     auto gipa = (PFN_vkGetInstanceProcAddr)dlsym(vk, "vkGetInstanceProcAddr");
     if (!gipa) return false;
     auto create = (PFN_vkCreateInstance)gipa(VK_NULL_HANDLE, "vkCreateInstance");
@@ -302,7 +309,19 @@ bool driver_works(void* vk) {
     auto devices = (PFN_vkEnumeratePhysicalDevices)gipa(inst, "vkEnumeratePhysicalDevices");
     auto destroy = (PFN_vkDestroyInstance)gipa(inst, "vkDestroyInstance");
     uint32_t n = 0;
-    const bool ok = devices && devices(inst, &n, nullptr) == VK_SUCCESS && n > 0;
+    bool ok = devices && devices(inst, &n, nullptr) == VK_SUCCESS && n > 0;
+    if (ok) {
+        std::vector<VkPhysicalDevice> list(n);
+        auto props = (PFN_vkGetPhysicalDeviceProperties)gipa(inst, "vkGetPhysicalDeviceProperties");
+        ok = props && devices(inst, &n, list.data()) == VK_SUCCESS;
+        if (ok) {
+            VkPhysicalDeviceProperties p{};
+            props(list[0], &p);
+            *version = p.apiVersion;
+            fprintf(stderr, "[driver] %s: Vulkan %u.%u\n", p.deviceName, VK_VERSION_MAJOR(p.apiVersion),
+                    VK_VERSION_MINOR(p.apiVersion));
+        }
+    }
     if (destroy) destroy(inst, nullptr);
     return ok;
 }
@@ -325,9 +344,15 @@ void load_custom_driver(const std::string& internal) {
         fprintf(stderr, "[driver] %s nao abriu (exige Android 9+): usando o driver do aparelho\n", name.c_str());
         return;
     }
-    if (!driver_works(vk)) {
+    uint32_t version = 0;
+    if (!driver_works(vk, &version)) {
         fprintf(stderr, "[driver] %s nao inicializou neste aparelho: usando o driver do aparelho\n", name.c_str());
         return;
+    }
+    if (version < VK_MAKE_VERSION(1, 1, 0)) {
+        // o ANGLE exige 1.1: experimental, o Mesa passa a anunciar 1.1 (nao cria recursos que faltem)
+        setenv("MESA_VK_VERSION_OVERRIDE", "1.1", 1);
+        fprintf(stderr, "[driver] forcando Vulkan 1.1 (experimental)\n");
     }
     char h[32];
     snprintf(h, sizeof h, "%p", vk);
@@ -541,6 +566,10 @@ void android_main(android_app* state) {
         setenv("ANGLE_DEFAULT_PLATFORM", "vulkan", 1);
         load_custom_driver(state->activity->internalDataPath);
     }
+    if (access((base + "/audiodump").c_str(), F_OK) == 0) {
+        cfg.audio_dump = base + "/audio.wav";
+        fprintf(stderr, "[teste] gravando o audio em audio.wav\n");
+    }
     static guest::GlPlatform gl;
     gl.get_proc = get_proc;
     gl.native_display = (void*)EGL_DEFAULT_DISPLAY;
@@ -640,7 +669,7 @@ public class LauncherActivity extends Activity {
         }
     }
 
-    static final int APK = 1, OBB = 2, ADDON = 3, DRIVER = 5;
+    static final int APK = 1, OBB = 2, ADDON = 3, DRIVER = 5, SAVE_WAV = 6;
     static final String LIB = "lib/armeabi-v7a/libASN_App_Android_10_Unity.so";
     static volatile boolean busy;
     TextView status;
@@ -749,6 +778,17 @@ public class LauncherActivity extends Activity {
         toggle(box, t("Modo leve (aparelhos fracos)", "Light mode (slow devices)"), "lite");
         toggle(box, t("Forçar OpenGL ES 2.0", "Force OpenGL ES 2.0"), "es2");
         toggle(box, t("Usar ANGLE (Vulkan)", "Use ANGLE (Vulkan)"), "angle");
+        toggle(box, t("Teste: gravar áudio (cerca de 11 MB por minuto)", "Test: record audio (about 11 MB per minute)"), "audiodump");
+        Button wav = new Button(this);
+        wav.setText(t("Salvar áudio gravado", "Save recorded audio"));
+        wav.setOnClickListener(v -> {
+            Intent in = new Intent(Intent.ACTION_CREATE_DOCUMENT);
+            in.addCategory(Intent.CATEGORY_OPENABLE);
+            in.setType("audio/wav");
+            in.putExtra(Intent.EXTRA_TITLE, "audio.wav");
+            startActivityForResult(in, SAVE_WAV);
+        });
+        box.addView(wav);
         Button drv = new Button(this);
         drv.setText(t("Importar driver Turnip/PanVK (.zip, modo ANGLE)", "Import Turnip/PanVK driver (.zip, ANGLE mode)"));
         drv.setOnClickListener(v -> {
@@ -806,6 +846,17 @@ public class LauncherActivity extends Activity {
     @Override protected void onActivityResult(int code, int result, Intent data) {
         if (result != RESULT_OK || data == null || data.getData() == null || busy) return;
         Uri uri = data.getData();
+        if (code == SAVE_WAV) {
+            try (InputStream in = new java.io.FileInputStream(new File(getExternalFilesDir(null), "audio.wav"));
+                 OutputStream out = getContentResolver().openOutputStream(uri)) {
+                byte[] buf = new byte[1 << 16];
+                for (int n; (n = in.read(buf)) > 0; ) out.write(buf, 0, n);
+                refresh(t("Áudio salvo.", "Audio saved."));
+            } catch (Exception e) {
+                refresh(t("Sem gravação: ", "No recording: ") + e.getMessage());
+            }
+            return;
+        }
         busy = true;
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         refresh(t("Copiando... nao feche o app", "Copying... keep the app open"));
