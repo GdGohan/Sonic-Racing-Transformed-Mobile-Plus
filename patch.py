@@ -337,7 +337,7 @@ void load_custom_driver(const std::string& internal) {
     hooks.erase(hooks.rfind('/') + 1);
     // o Turnip/Mesa escreve no log.txt o motivo de uma falha na inicializacao
     setenv("MESA_LOG", "file", 1);
-    setenv("TU_DEBUG", "startup", 1);
+    setenv("TU_DEBUG", "startup,noconform", 1);  // noconform: libera Vulkan 1.1+ na a610
     void* vk = adrenotools_open_libvulkan(RTLD_NOW, ADRENOTOOLS_DRIVER_CUSTOM, internal.c_str(), hooks.c_str(),
                                           dir.c_str(), name.c_str(), nullptr, nullptr);
     if (!vk) {
@@ -348,11 +348,6 @@ void load_custom_driver(const std::string& internal) {
     if (!driver_works(vk, &version)) {
         fprintf(stderr, "[driver] %s nao inicializou neste aparelho: usando o driver do aparelho\n", name.c_str());
         return;
-    }
-    if (version < VK_MAKE_VERSION(1, 1, 0)) {
-        // o ANGLE exige 1.1: experimental, o Mesa passa a anunciar 1.1 (nao cria recursos que faltem)
-        setenv("MESA_VK_VERSION_OVERRIDE", "1.1", 1);
-        fprintf(stderr, "[driver] forcando Vulkan 1.1 (experimental)\n");
     }
     char h[32];
     snprintf(h, sizeof h, "%p", vk);
@@ -1143,6 +1138,20 @@ edit(GL, "        log_link_failure(c->r[0]);\n        warm_program_linked(c->r[0
         }
         log_link_failure(c->r[0]);
         warm_program_linked(c->r[0]);""")
+
+# audio: o aviso "bloco tocado" sai no ritmo do som, como no OpenSL real. Em rajadas, o mixer do
+# jogo nao enchia o bloco a tempo e o anterior tocava de novo (voz robotica)
+edit("runtime/opensl.cpp", "        {\n            std::lock_guard<std::mutex> lk(g_report_mu);\n            ++g_report.buffers_played;",
+     """        if (sink && frame_bytes) {
+            const auto period = std::chrono::microseconds((uint64_t)bytes * 1000000000ull / ((uint64_t)frame_bytes * p->rate_mhz));
+            const auto late = std::chrono::steady_clock::now() - 2 * period;  // ate 2 blocos de folga
+            next += period;
+            if (next < late) next = late;
+            std::this_thread::sleep_until(next);
+        }
+        {
+            std::lock_guard<std::mutex> lk(g_report_mu);
+            ++g_report.buffers_played;""")
 
 # opcao para deixar os shaders de brilho e reflexo como sao no jogo
 edit("runtime/host_config.h", "    bool sun_only = false;", "    bool port_shaders = true;\n    bool sun_only = false;")
