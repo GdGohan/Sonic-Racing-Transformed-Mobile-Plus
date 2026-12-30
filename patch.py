@@ -532,7 +532,6 @@ void android_main(android_app* state) {
         cfg.shadows = cfg.ssao = cfg.bloom = cfg.hdr = 0;
         cfg.bloom_pc = false;
         cfg.aa_mode = cfg.kart_sun = 0.0f;
-        cfg.gl_check = true;
         fprintf(stderr, "[teste] modo de compatibilidade\n");
     }
     if (access((base + "/noaddon").c_str(), F_OK) == 0) {
@@ -659,7 +658,7 @@ public class LauncherActivity extends Activity {
         }
     }
 
-    static final int OBB = 2, ADDON = 3, DRIVER = 5;
+    static final int OBB = 2, ADDON = 3, DRIVER = 5, EXPORT_SAVE = 6, IMPORT_SAVE = 7;
     static final String LIB = "lib/armeabi-v7a/libASN_App_Android_10_Unity.so";
     static volatile boolean busy;
     TextView status;
@@ -764,7 +763,7 @@ public class LauncherActivity extends Activity {
         play.setText(t("JOGAR", "PLAY"));
         play.setOnClickListener(v -> startActivity(new Intent(this, Game.class)));
         box.addView(play);
-        toggle(box, t("Teste: sem efeitos gráficos", "Test: no graphics effects"), "compat");
+        toggle(box, t("Sem efeitos gráficos (mais rápido)", "No graphics effects (faster)"), "compat");
         toggle(box, t("Teste: sem SASRT+", "Test: without SASRT+"), "noaddon");
         toggle(box, t("Modo leve (aparelhos fracos)", "Light mode (slow devices)"), "lite");
         toggle(box, t("Forçar OpenGL ES 2.0", "Force OpenGL ES 2.0"), "es2");
@@ -787,6 +786,25 @@ public class LauncherActivity extends Activity {
             refresh(t("Usando o driver do aparelho.", "Using the system driver."));
         });
         box.addView(noDrv);
+        Button exp = new Button(this);
+        exp.setText(t("Exportar save", "Export save"));
+        exp.setOnClickListener(v -> {
+            Intent in = new Intent(Intent.ACTION_CREATE_DOCUMENT);
+            in.addCategory(Intent.CATEGORY_OPENABLE);
+            in.setType("application/zip");
+            in.putExtra(Intent.EXTRA_TITLE, "SASRT-save.zip");
+            startActivityForResult(in, EXPORT_SAVE);
+        });
+        box.addView(exp);
+        Button imp = new Button(this);
+        imp.setText(t("Importar save", "Import save"));
+        imp.setOnClickListener(v -> {
+            Intent in = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+            in.addCategory(Intent.CATEGORY_OPENABLE);
+            in.setType("*/*");
+            startActivityForResult(in, IMPORT_SAVE);
+        });
+        box.addView(imp);
         Button log = new Button(this);
         log.setText(t("Copiar log", "Copy log"));
         log.setOnClickListener(v -> copyLog());
@@ -855,9 +873,9 @@ public class LauncherActivity extends Activity {
 
     void refresh(String msg) {
         boolean a = apk().isFile(), o = hasObb(), z = addon().isFile();
-        status.setText(t("Jogo: ", "Game: ") + (a && !busy ? "OK" : "...") + "\\nOBB: " + (o ? "OK" : "-") + "\\nSASRT+: " + (z ? "OK" : "-")
-                + "\\nDriver: " + (driverName() == null ? t("do aparelho", "system") : driverName())
-                + (msg == null ? "" : "\\n\\n" + msg));
+        status.setText(t("Jogo: ", "Game: ") + (a && !busy ? "OK" : "...") + "\nOBB: " + (o ? "OK" : "-") + "\nSASRT+: " + (z ? "OK" : "-")
+                + "\nDriver: " + (driverName() == null ? t("do aparelho", "system") : driverName())
+                + (msg == null ? "" : "\n\n" + msg));
         for (Button p : picks) p.setEnabled(!busy);
         play.setEnabled(!busy && a && o);
     }
@@ -871,8 +889,16 @@ public class LauncherActivity extends Activity {
         new Thread(() -> {
             String msg;
             try {
-                importFile(code, uri);
-                msg = t("Importado.", "Imported.");
+                if (code == EXPORT_SAVE) {
+                    exportSave(uri);
+                    msg = t("Save exportado.", "Save exported.");
+                } else if (code == IMPORT_SAVE) {
+                    importSave(uri);
+                    msg = t("Save importado.", "Save imported.");
+                } else {
+                    importFile(code, uri);
+                    msg = t("Importado.", "Imported.");
+                }
             } catch (Exception e) {
                 msg = t("Erro: ", "Error: ") + e.getMessage();
             }
@@ -938,6 +964,70 @@ public class LauncherActivity extends Activity {
                 dest = new File(obbDir, new File(name).getName());
             }
             if (!tmp.renameTo(dest)) throw new IOException("rename");
+        } finally {
+            tmp.delete();
+        }
+    }
+
+    File saveDir() { return new File(getExternalFilesDir(null), "userdata"); }
+
+    /** Fora do save: caches de shaders, opcoes de cheat e a copia parcial. */
+    static boolean isSave(String name) {
+        return !name.startsWith("saartplus_warm") && !name.startsWith("saartplus_cut") && !name.startsWith("cheat_");
+    }
+
+    void zipDir(File dir, String prefix, java.util.zip.ZipOutputStream z) throws IOException {
+        File[] list = dir.listFiles();
+        if (list == null) return;
+        byte[] buf = new byte[1 << 16];
+        for (File f : list) {
+            if (!isSave(f.getName())) continue;
+            if (f.isDirectory()) { zipDir(f, prefix + f.getName() + "/", z); continue; }
+            z.putNextEntry(new ZipEntry(prefix + f.getName()));
+            try (InputStream in = new java.io.FileInputStream(f)) {
+                for (int n; (n = in.read(buf)) > 0; ) z.write(buf, 0, n);
+            }
+            z.closeEntry();
+        }
+    }
+
+    void writeSave(OutputStream out) throws IOException {
+        try (java.util.zip.ZipOutputStream z = new java.util.zip.ZipOutputStream(out)) {
+            z.putNextEntry(new ZipEntry("sasrt_save.txt"));
+            z.closeEntry();
+            zipDir(saveDir(), "userdata/", z);
+        }
+    }
+
+    void exportSave(Uri uri) throws IOException {
+        writeSave(getContentResolver().openOutputStream(uri, "wt"));
+    }
+
+    void importSave(Uri uri) throws IOException {
+        File tmp = new File(getExternalFilesDir(null), "save.part");
+        byte[] buf = new byte[1 << 16];
+        try {
+            try (InputStream in = getContentResolver().openInputStream(uri); OutputStream out = new FileOutputStream(tmp)) {
+                for (int n; (n = in.read(buf)) > 0; ) out.write(buf, 0, n);
+            }
+            try (ZipFile z = new ZipFile(tmp)) {
+                if (z.getEntry("sasrt_save.txt") == null)
+                    throw new IOException(t("este zip nao e um save exportado", "this zip is not an exported save"));
+                // copia do save atual, caso o importado seja o errado
+                writeSave(new FileOutputStream(new File(getExternalFilesDir(null), "save_backup.zip")));
+                String root = saveDir().getCanonicalPath() + File.separator;
+                java.util.Enumeration<? extends ZipEntry> all = z.entries();
+                while (all.hasMoreElements()) {
+                    ZipEntry e = all.nextElement();
+                    if (e.isDirectory() || !e.getName().startsWith("userdata/")) continue;
+                    File f = new File(getExternalFilesDir(null), e.getName());
+                    if (!f.getCanonicalPath().startsWith(root)) throw new IOException("zip");
+                    f.getParentFile().mkdirs();
+                    try (InputStream in = z.getInputStream(e); OutputStream out = new FileOutputStream(f)) {
+                        for (int n; (n = in.read(buf)) > 0; ) out.write(buf, 0, n);
+                    }
+                }
+            }
         } finally {
             tmp.delete();
         }
@@ -1219,7 +1309,63 @@ if "# ---- Android (patch.py)" not in (root / "CMakeLists.txt").read_text():
         f.write(CMAKE)
 print("patch.py: ok")
 
-# modo leve / compativel: nenhum shader do port, so o fonte original do jogo (os efeitos ficam
-# desligados, entao os uniforms saart_* nunca sao definidos e algumas texturas saiam pretas)
-edit("runtime/gles_host.cpp", "        if (!patched.empty()) {\n            {\n                std::lock_guard<std::mutex> lk(g_mu);\n                g_unpatched_src[c->r[0]] = src;",
-     "        if (!host_config().port_shaders) {\n            patched.clear();\n            std::lock_guard<std::mutex> lk(g_mu);\n            g_spec_orig.erase(c->r[0]);\n        }\n        if (!patched.empty()) {\n            {\n                std::lock_guard<std::mutex> lk(g_mu);\n                g_unpatched_src[c->r[0]] = src;")
+# ---- contador de FPS: canto superior esquerdo, amarelo inclinado com contorno, como o HUD ----
+FPS = "runtime/gl_fps.cpp"
+_t = (root / FPS).read_text()
+_a, _b = _t.index("// Rasterizes `text` at one texel"), _t.index("struct Saved {")
+edit(FPS, _t[_a:_b], r"""// 4 texels por ponto da fonte, inclinado, degrade amarelo -> laranja e contorno escuro
+void upload_text(const std::string& text) {
+    const int k4 = 4, edge = 3, pad = edge + 1, adv = 6 * k4, gh = 7 * k4, lean = gh / 4;
+    const size_t heat_at = text.find("  ");
+    const int th = g_thermal.load();
+    g_tex_w = pad * 2 + (int)text.size() * adv + lean;
+    g_tex_h = pad * 2 + gh;
+    std::vector<int> ink((size_t)g_tex_w * g_tex_h, 0);  // 0 vazio, 1 numero, 2 palavra de calor
+    for (size_t k = 0; k < text.size(); ++k) {
+        const uint8_t* rows = glyph(text[k]);
+        if (!rows) continue;
+        for (int y = 0; y < gh; ++y)
+            for (int x = 0; x < 5 * k4; ++x)
+                if (rows[y / k4] & (0x10 >> (x / k4)))
+                    ink[(size_t)(pad + y) * g_tex_w + pad + (int)k * adv + x + (gh - 1 - y) / 4] =
+                        heat_at != std::string::npos && k > heat_at ? 2 : 1;
+    }
+    std::vector<uint8_t> px((size_t)g_tex_w * g_tex_h * 4, 0);
+    for (int y = 0; y < g_tex_h; ++y)
+        for (int x = 0; x < g_tex_w; ++x) {
+            uint8_t* p = &px[((size_t)y * g_tex_w + x) * 4];
+            const int v = ink[(size_t)y * g_tex_w + x];
+            if (v == 2 && th >= 0 && th <= 3) {
+                p[0] = kHeatRgb[th][0], p[1] = kHeatRgb[th][1], p[2] = kHeatRgb[th][2], p[3] = 255;
+            } else if (v) {
+                p[0] = 255, p[1] = (uint8_t)std::clamp(240 - (y - pad) * 130 / gh, 110, 240), p[2] = 20, p[3] = 255;
+            } else {
+                for (int dy = -edge; dy <= edge && !p[3]; ++dy)
+                    for (int dx = -edge; dx <= edge; ++dx) {
+                        const int xx = x + dx, yy = y + dy;
+                        if (dx * dx + dy * dy <= edge * edge + 1 && xx >= 0 && yy >= 0 && xx < g_tex_w && yy < g_tex_h &&
+                            ink[(size_t)yy * g_tex_w + xx]) {
+                            p[0] = 20, p[1] = 12, p[2] = 50, p[3] = 255;
+                            break;
+                        }
+                    }
+            }
+        }
+    gl.glBindTexture(0x0DE1, g_tex);
+    gl.glPixelStorei(0x0CF5, 1);  // UNPACK_ALIGNMENT
+    gl.glTexImage2D(0x0DE1, 0, 0x1908, g_tex_w, g_tex_h, 0, 0x1908, 0x1401, px.data());
+    gl.glTexParameteri(0x0DE1, 0x2801, 0x2601);  // LINEAR
+    gl.glTexParameteri(0x0DE1, 0x2800, 0x2601);
+    gl.glTexParameteri(0x0DE1, 0x2802, 0x812F);  // CLAMP_TO_EDGE
+    gl.glTexParameteri(0x0DE1, 0x2803, 0x812F);
+    g_text = text;
+}
+
+""")
+edit(FPS, "int bw = g_tex_w * dot, bh = g_tex_h * dot;", "int bh = dot * 13, bw = g_tex_w * bh / g_tex_h;")
+edit(FPS, "int x1 = w - margin - cfg.safe_right, x0 = x1 - bw;", "int x0 = margin + cfg.safe_right, x1 = x0 + bw;")
+edit(FPS, "x1 = (float)hc.width - 3.0f * dot - (float)hc.safe_right,", "x1 = 3.0f * dot + (float)hc.safe_right + 73.0f * dot,")
+edit("platform/android/android_main.cpp", '    A::set_text_rasterizer(rasterize);\n',
+     '    A::set_text_rasterizer(rasterize);\n    if (access((base + "/showfps").c_str(), F_OK) == 0) cfg.show_fps = true;\n')
+_J = "platform/android/java/gg/gdgohan/saart/LauncherActivity.java"
+edit(_J, '        toggle(box, t("Forçar OpenGL ES 2.0"', '        toggle(box, t("Mostrar FPS", "Show FPS"), "showfps");\n        toggle(box, t("Forçar OpenGL ES 2.0"')
