@@ -1500,8 +1500,10 @@ edit(_JV, "if (focus) immersive();  // volta a esconder depois de um dialogo ou 
                 b.setAllCaps(false);
                 b.setText(name + p.getProperty(t[0], t[3]));
                 b.setOnClickListener(x -> {
-                    int i = java.util.Arrays.asList(t).indexOf(p.getProperty(t[0], t[3]));
-                    String next = t[i < 3 || i + 1 >= t.length ? 3 : i + 1];
+                    String cur = p.getProperty(t[0], t[3]);
+                    int i = 3;
+                    while (i < t.length && !t[i].equals(cur)) i++;
+                    String next = t[i + 1 >= t.length ? 3 : i + 1];
                     p.setProperty(t[0], next);
                     b.setText(name + next);
                     try (java.io.FileWriter w = new java.io.FileWriter(file)) {
@@ -1567,7 +1569,7 @@ edit(GL, _A, '''    if (host_config().lite_light) {
     }
 ''' + _A)
 edit(GL, "std::string patch_kart_lights_fs(const std::string& src) {\n",
-     "std::string patch_kart_lights_fs(const std::string& src) {\n    if (host_config().lite_light) return \"\";\n")
+     "std::string patch_kart_lights_fs(const std::string& src) {\n    if (std::smatch a; host_config().lite_light && !rx_search(src, a, kAmbientLit) && !rx_search(src, a, kAmbientFirst) && !rx_search(src, a, kAmbientOnly)) return \"\";\n")
 
 # luz por vertice
 edit(GL, "                      (facecam && out.find(\"uniform mediump float saart_sfx;\") == std::string::npos ? \"uniform mediump float saart_sfx;\\n\" : \"\"));\n",
@@ -1601,12 +1603,12 @@ edit(_M, "        cfg.sun_lit = cfg.sun_only = cfg.port_shaders = sasrt;\n      
 
 # graphics.txt (pagina Graficos) vale por cima de tudo
 _P = r'    fprintf(stderr, "OpenGL ES %d, %dx%d\n", g_es, cfg.width, cfg.height);'
-edit(_M, _P, r'''    if (std::ifstream gf{base + "/graphics.txt"}) {
+edit(_M, _P, r'''    if (std::ifstream gf{base + "/graphics.txt"}; gf && g_live_file.empty()) {
         std::map<std::string, float> v;
         { std::string k; float x; while (gf >> k >> x) v[k] = x; }
         auto g = [&](const char* k, float d) { auto i = v.find(k); return i == v.end() ? d : i->second; };
         const bool es3 = g_es != 2, sasrt = !cfg.addon_file.empty();
-        const int luz = (int)g("luz", 1), sombra = es3 ? (int)g("sombras", 0) : 0, ao = es3 ? (int)g("ao", 0) : 0;
+        const int luz = sasrt && (int)g("luz", 1) < 1 ? 1 : (int)g("luz", 1), sombra = es3 ? (int)g("sombras", 0) : 0, ao = es3 ? (int)g("ao", 0) : 0;
         cfg.render_scale = g("escala", 0.7f);
         cfg.race_fps = g("fps", 60);
         cfg.sun_lit = cfg.port_shaders = sasrt && luz > 0;
@@ -1642,7 +1644,7 @@ edit(_J, '    static int rotation(Activity a) {', r'''    // {chave, nome pt, no
     static final String[][] GFX = {
         {"escala", "Resolução", "Resolution", "0.4:40%|0.5:50%|0.6:60%|0.7:70%|0.85:85%|1:100%"},
         {"fps", "FPS", "FPS", "30:30|40:40|60:60"},
-        {"luz", "Iluminação (SASRT+)", "Lighting (SASRT+)", "0:Jogo / Game|1:Leve / Light|2:PC"},
+        {"luz", "Iluminação (SASRT+)", "Lighting (SASRT+)", "1:Leve / Light|2:PC"},
         {"forca", "Intensidade da luz leve", "Light strength (Light mode)", "0.55:55%|0.7:70%|0.85:85%|1:100%"},
         {"sombras", "Sombras (só luz PC)", "Shadows (PC light only)", "0:Off|1:1|2:2|3:3"},
         {"ao", "Oclusão (AO)", "Ambient occlusion", "0:Off|1:1|2:2"},
@@ -1656,7 +1658,7 @@ edit(_J, '    static int rotation(Activity a) {', r'''    // {chave, nome pt, no
     };
     // mesma ordem de GFX
     static final String[][] PRESETS = {
-        {"0.4", "30", "0", "1", "0", "0", "0", "0", "0", "0", "0", "0", "0"},
+        {"0.4", "30", "1", "1", "0", "0", "0", "0", "0", "0", "0", "0", "0"},
         {"0.5", "60", "1", "1", "0", "0", "0", "0", "0", "0", "0", "0", "0"},
         {"0.7", "60", "1", "1", "0", "0", "1", "0", "0", "0", "0", "0", "1"},
         {"0.85", "60", "2", "1", "1", "1", "1", "1", "0", "1", "1", "0", "1"},
