@@ -21,6 +21,8 @@ def write(rel, text):
 MAIN = r'''// Front end Android (NativeActivity) - GdGohan Edition
 #include <EGL/egl.h>
 #include <EGL/eglext.h>
+#include <adrenotools/driver.h>
+#include <string>
 #include <android/log.h>
 #include <android/sensor.h>
 #include <android_native_app_glue.h>
@@ -281,6 +283,27 @@ void apply_config(guest::HostConfig& c) {
 }
 
 // O jogo pede contexto ES 2; tenta ES 3 (efeitos do port) e cai para ES 2.
+// Driver Vulkan importado (Turnip / PanVK): o ANGLE recebe o libvulkan aberto pelo adrenotools
+void load_custom_driver(const std::string& internal) {
+    const std::string dir = internal + "/driver/";
+    std::ifstream f(dir + "name.txt");
+    std::string name;
+    if (!std::getline(f, name) || name.empty()) return;
+    Dl_info d{};
+    if (!dladdr((void*)&load_custom_driver, &d) || !d.dli_fname) return;
+    std::string hooks = d.dli_fname;
+    hooks.erase(hooks.rfind('/') + 1);
+    void* vk = adrenotools_open_libvulkan(RTLD_NOW, ADRENOTOOLS_DRIVER_CUSTOM, internal.c_str(), hooks.c_str(),
+                                          dir.c_str(), name.c_str(), nullptr, nullptr);
+    if (!vk) {
+        fprintf(stderr, "[driver] %s nao abriu (exige Android 9+): usando o driver do aparelho\n", name.c_str());
+        return;
+    }
+    char h[32];
+    snprintf(h, sizeof h, "%p", vk);
+    setenv("SAART_LIBVULKAN_HANDLE", h, 1);
+    fprintf(stderr, "[driver] pedido: %s (confira o GL_RENDERER abaixo)\n", name.c_str());
+}
 decltype(&eglCreateContext) g_create_context = nullptr;
 EGLContext create_context(EGLDisplay d, EGLConfig c, EGLContext share, const EGLint*) {
     const EGLint a[] = {EGL_CONTEXT_CLIENT_VERSION, g_es, EGL_NONE};
@@ -473,7 +496,10 @@ void android_main(android_app* state) {
     fprintf(stderr, "OpenGL ES %d, %dx%d\n", g_es, cfg.width, cfg.height);
 
     g_angle = access((base + "/angle").c_str(), F_OK) == 0;
-    if (g_angle) setenv("ANGLE_DEFAULT_PLATFORM", "vulkan", 1);
+    if (g_angle) {
+        setenv("ANGLE_DEFAULT_PLATFORM", "vulkan", 1);
+        load_custom_driver(state->activity->internalDataPath);
+    }
     static guest::GlPlatform gl;
     gl.get_proc = get_proc;
     gl.native_display = (void*)EGL_DEFAULT_DISPLAY;
@@ -568,7 +594,7 @@ public class LauncherActivity extends Activity {
         }
     }
 
-    static final int APK = 1, OBB = 2, ADDON = 3;
+    static final int APK = 1, OBB = 2, ADDON = 3, DRIVER = 5;
     static final String LIB = "lib/armeabi-v7a/libASN_App_Android_10_Unity.so";
     static volatile boolean busy;
     TextView status;
@@ -677,6 +703,22 @@ public class LauncherActivity extends Activity {
         toggle(box, t("Modo leve (aparelhos fracos)", "Light mode (slow devices)"), "lite");
         toggle(box, t("Forçar OpenGL ES 2.0", "Force OpenGL ES 2.0"), "es2");
         toggle(box, t("Usar ANGLE (Vulkan)", "Use ANGLE (Vulkan)"), "angle");
+        Button drv = new Button(this);
+        drv.setText(t("Importar driver Turnip/PanVK (.zip, modo ANGLE)", "Import Turnip/PanVK driver (.zip, ANGLE mode)"));
+        drv.setOnClickListener(v -> {
+            Intent in = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+            in.addCategory(Intent.CATEGORY_OPENABLE);
+            in.setType("*/*");
+            startActivityForResult(in, DRIVER);
+        });
+        box.addView(drv);
+        Button noDrv = new Button(this);
+        noDrv.setText(t("Remover driver importado", "Remove imported driver"));
+        noDrv.setOnClickListener(v -> {
+            clearDriver();
+            refresh(t("Usando o driver do aparelho.", "Using the system driver."));
+        });
+        box.addView(noDrv);
         Button log = new Button(this);
         log.setText(t("Copiar log", "Copy log"));
         log.setOnClickListener(v -> copyLog());
@@ -709,6 +751,7 @@ public class LauncherActivity extends Activity {
     void refresh(String msg) {
         boolean a = apk().isFile(), o = hasObb(), z = addon().isFile();
         status.setText("APK: " + (a ? "OK" : "-") + "\\nOBB: " + (o ? "OK" : "-") + "\\nSASRT+: " + (z ? "OK" : "-")
+                + "\\nDriver: " + (driverName() == null ? t("do aparelho", "system") : driverName())
                 + (msg == null ? "" : "\\n\\n" + msg));
         for (Button p : picks) p.setEnabled(!busy);
         play.setEnabled(!busy && a && o);
@@ -746,6 +789,12 @@ public class LauncherActivity extends Activity {
                 int s = c.getColumnIndex(OpenableColumns.SIZE);
                 if (s >= 0) size = c.getLong(s);
             }
+        }
+        if (code == DRIVER) {
+            if (!name.toLowerCase(Locale.ROOT).endsWith(".zip"))
+                throw new IOException(t("escolha um arquivo .zip", "pick a .zip file"));
+            importDriver(uri);
+            return;
         }
         String ext = code == APK ? ".apk" : code == OBB ? ".obb" : ".zip";
         if (!name.toLowerCase(Locale.ROOT).endsWith(ext))
@@ -789,6 +838,62 @@ public class LauncherActivity extends Activity {
             if (code == APK) new File(original(), LIB).delete();  // o nativo extrai de novo
         } finally {
             tmp.delete();
+        }
+    }
+
+    File driverDir() { return new File(getFilesDir(), "driver"); }  // interno: o Android permite dlopen
+
+    void clearDriver() {
+        File[] old = driverDir().listFiles();
+        if (old != null) for (File f : old) f.delete();
+    }
+
+    String driverName() {
+        try (java.io.BufferedReader r = new java.io.BufferedReader(new java.io.FileReader(new File(driverDir(), "name.txt")))) {
+            return r.readLine();
+        } catch (IOException e) {
+            return null;
+        }
+    }
+
+    /** Pacote no formato AdrenoTools: .so (+ meta.json com "libraryName"). */
+    void importDriver(Uri uri) throws Exception {
+        File dir = driverDir();
+        if (!dir.isDirectory() && !dir.mkdirs()) throw new IOException("mkdir");
+        clearDriver();
+        String lib = null, meta = null;
+        java.util.List<String> libs = new java.util.ArrayList<>();
+        try (java.util.zip.ZipInputStream z = new java.util.zip.ZipInputStream(getContentResolver().openInputStream(uri))) {
+            byte[] buf = new byte[1 << 16];
+            for (ZipEntry e; (e = z.getNextEntry()) != null; ) {
+                if (e.isDirectory()) continue;
+                String n = new File(e.getName()).getName();  // sem caminhos do zip
+                if (!n.endsWith(".so") && !n.equals("meta.json")) continue;
+                File out = new File(dir, n);
+                try (OutputStream o = new FileOutputStream(out)) {
+                    for (int k; (k = z.read(buf)) > 0; ) o.write(buf, 0, k);
+                }
+                if (n.endsWith(".so")) {
+                    libs.add(n);
+                    out.setReadOnly();
+                } else {
+                    try (java.io.RandomAccessFile r = new java.io.RandomAccessFile(out, "r")) {
+                        byte[] m = new byte[(int) r.length()];
+                        r.readFully(m);
+                        meta = new String(m, "UTF-8");
+                    }
+                }
+            }
+        }
+        if (meta != null) lib = new org.json.JSONObject(meta).optString("libraryName", null);
+        if (lib == null) for (String n : libs) if (n.startsWith("libvulkan") || n.startsWith("vulkan.")) lib = n;
+        if (lib == null && libs.size() == 1) lib = libs.get(0);
+        if (lib == null || !libs.contains(lib)) {
+            clearDriver();
+            throw new IOException(t("zip sem driver Vulkan (.so)", "no Vulkan driver (.so) in the zip"));
+        }
+        try (OutputStream o = new FileOutputStream(new File(dir, "name.txt"))) {
+            o.write(lib.getBytes("UTF-8"));
         }
     }
 
@@ -852,7 +957,8 @@ if(ANDROID)
   add_library(saart SHARED platform/android/android_main.cpp platform/common/game_app.cpp
     platform/common/zip_extract.cpp ${GLUE}/android_native_app_glue.c)
   target_include_directories(saart PRIVATE platform/common ${GLUE})
-  target_link_libraries(saart PRIVATE runtime android log EGL GLESv2 dl z)
+  add_subdirectory(${CMAKE_SOURCE_DIR}/libadrenotools adrenotools)
+  target_link_libraries(saart PRIVATE runtime adrenotools android log EGL GLESv2 dl z)
   target_link_options(saart PRIVATE -u ANativeActivity_onCreate -Wl,-z,max-page-size=16384)
   set_target_properties(runtime platform_desktop lifted PROPERTIES POSITION_INDEPENDENT_CODE ON)
   target_compile_options(lifted PRIVATE -g0)
@@ -902,6 +1008,44 @@ edit(GL, "void gl_set_platform(const GlPlatform& p_in) {",
 # sem o SASRT+ nao existem as planilhas do Mobile Tour: rodar o setup so uma vez
 edit("runtime/mobile_tour.cpp", "    const uint32_t lr = c->r[14];\n    fn_004e3e84_orig(c);\n",
      "    const uint32_t lr = c->r[14];\n    if (host_config().addon_file.empty()) { fn_004e3e84_orig(c); return; }\n    fn_004e3e84_orig(c);\n")
+
+# rede de seguranca: se o programa nao ligar, TODOS os shaders dele voltam ao fonte do jogo
+# (no modo leve o fragment shader pedia saart_wp e o vertex shader, sem o sol do port, nao entregava)
+edit(GL, "NameMap<std::string> g_unpatched_src;",
+     "NameMap<std::string> g_game_src;       // fonte do jogo de todo shader alterado\nNameMap<std::string> g_unpatched_src;")
+edit(GL, "                g_unpatched_src[c->r[0]] = src;  // restored if the patched source fails to compile\n",
+     "                g_unpatched_src[c->r[0]] = src;  // restored if the patched source fails to compile\n                g_game_src[c->r[0]] = src;\n")
+edit(GL, "        } else {\n            gl.glShaderSource(c->r[0], n, strs.data(), lens);\n",
+     "        } else {\n            { std::lock_guard<std::mutex> lk(g_mu); g_game_src.erase(c->r[0]); }\n            gl.glShaderSource(c->r[0], n, strs.data(), lens);\n")
+edit(GL, "        log_link_failure(c->r[0]);\n        warm_program_linked(c->r[0]);",
+     r"""        {
+            I ok = 1;
+            gl.glGetProgramiv(c->r[0], 0x8B82, &ok);
+            if (!ok) {
+                U ids[8] = {};
+                I na = 0, back = 0;
+                gl.glGetAttachedShaders(c->r[0], 8, &na, ids);
+                for (I k = 0; k < na && k < 8; ++k) {
+                    std::string game;
+                    {
+                        std::lock_guard<std::mutex> lk(g_mu);
+                        auto it = g_game_src.find(ids[k]);
+                        if (it != g_game_src.end()) game = it->second;
+                    }
+                    if (game.empty()) continue;
+                    const char* one = game.c_str();
+                    gl.glShaderSource(ids[k], 1, &one, nullptr);
+                    gl.glCompileShader(ids[k]);
+                    ++back;
+                }
+                if (back) {
+                    gl.glLinkProgram(c->r[0]);
+                    host_log("[fallback] program " + std::to_string(c->r[0]) + " religado com os shaders do jogo\n");
+                }
+            }
+        }
+        log_link_failure(c->r[0]);
+        warm_program_linked(c->r[0]);""")
 
 # opcao para deixar os shaders de brilho e reflexo como sao no jogo
 edit("runtime/host_config.h", "    bool sun_only = false;", "    bool port_shaders = true;\n    bool sun_only = false;")
