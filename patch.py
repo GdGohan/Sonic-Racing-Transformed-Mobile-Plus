@@ -1888,13 +1888,14 @@ void frame_hook(uint64_t n) {
     const auto now = clock::now();
     const float d = std::chrono::duration<float, std::milli>(now - last).count();
     last = now;
-    if (d < 500.0f) ms.push_back(d), total += d;  // pausas e carregamentos ficam de fora
+    if (d < 2000.0f) ms.push_back(d), total += d;  // pausas ficam de fora
     if (total >= 10000.0 && !ms.empty()) {
         elapsed += total / 1000.0;
         const size_t k = ms.size() * 99 / 100;
         std::nth_element(ms.begin(), ms.begin() + k, ms.end());
+        const float worst = *std::max_element(ms.begin(), ms.end());
         if (FILE* f = fopen(g_fps_file.c_str(), "a")) {
-            fprintf(f, "%.0f,%.1f,%.1f\n", elapsed, ms.size() * 1000.0 / total, 1000.0f / ms[k]);
+            fprintf(f, "%.0f,%.1f,%.1f,%.0f\n", elapsed, ms.size() * 1000.0 / total, 1000.0f / ms[k], worst);
             fclose(f);
         }
         ms.clear(), total = 0;
@@ -1906,7 +1907,16 @@ void android_main(android_app* state) {''')
 edit(_M, _P, r'''    if (access((base + "/nolamps").c_str(), F_OK) == 0) cfg.lite_lamps = false;
     if (access((base + "/fpslog").c_str(), F_OK) == 0) {
         g_fps_file = base + "/fps.csv";
-        if (FILE* f = fopen(g_fps_file.c_str(), "w")) { fputs("segundos,fps_medio,fps_1_baixo\n", f); fclose(f); }
+        struct stat st{};  // guarda as sessoes anteriores para comparar; recomeca acima de 256 KB
+        const bool fresh = stat(g_fps_file.c_str(), &st) != 0 || st.st_size > 256 * 1024;
+        if (FILE* f = fopen(g_fps_file.c_str(), fresh ? "w" : "a")) {
+            fprintf(f, "# escala=%.2f limite_mp=%.2f fps=%.0f luz=%s aa=%.0f fsr=%d gles=%d angle=%d sem_lampadas=%d\n",
+                    cfg.render_scale, cfg.render_mp_cap, cfg.race_fps,
+                    !cfg.sun_lit ? "original" : cfg.lite_light ? "leve" : "pc", cfg.aa_mode, (int)(cfg.fsr != 0), g_es,
+                    (int)(access((base + "/angle").c_str(), F_OK) == 0), (int)!cfg.lite_lamps);
+            fputs("segundos,fps_medio,fps_1_baixo,pior_quadro_ms\n", f);
+            fclose(f);
+        }
         guest::gl_set_frame_hook(frame_hook);
     }
 ''' + _P)
