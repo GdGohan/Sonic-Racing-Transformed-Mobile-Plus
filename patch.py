@@ -1194,7 +1194,7 @@ MANIFEST = '''<?xml version="1.0" encoding="utf-8"?>
     <uses-permission android:name="android.permission.VIBRATE"/>
     <uses-feature android:glEsVersion="0x00020000" android:required="true"/>
     <application android:label="SASRT GdGohan Edition" android:hasCode="true" android:icon="@mipmap/ic_launcher" android:isGame="true"
-        android:allowAudioPlaybackCapture="true" android:maxAspectRatio="4.0" android:isGame="true"
+        android:allowAudioPlaybackCapture="true" android:maxAspectRatio="4.0"
         android:extractNativeLibs="true">
         <meta-data android:name="android.max_aspect" android:value="4.0"/>
         <activity android:name=".LauncherActivity" android:exported="true"
