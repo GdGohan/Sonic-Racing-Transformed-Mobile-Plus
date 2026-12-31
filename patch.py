@@ -1003,6 +1003,14 @@ public class LauncherActivity extends Activity {
         writeSave(getContentResolver().openOutputStream(uri, "wt"));
     }
 
+    /** Caminho dentro de userdata/, em qualquer nivel do zip; null se a entrada nao for dela. */
+    static String userPath(String name) {
+        final int i = ("/" + name).indexOf("/userdata/");
+        if (i < 0) return null;
+        final String rel = name.substring(i + "userdata/".length());
+        return rel.length() == 0 ? null : rel;
+    }
+
     void importSave(Uri uri) throws IOException {
         File tmp = new File(getExternalFilesDir(null), "save.part");
         byte[] buf = new byte[1 << 16];
@@ -1011,16 +1019,21 @@ public class LauncherActivity extends Activity {
                 for (int n; (n = in.read(buf)) > 0; ) out.write(buf, 0, n);
             }
             try (ZipFile z = new ZipFile(tmp)) {
-                if (z.getEntry("sasrt_save.txt") == null)
-                    throw new IOException(t("este zip nao e um save exportado", "this zip is not an exported save"));
+                // vale o exportado ou um zip feito a mao da pasta userdata
+                boolean found = false;
+                for (java.util.Enumeration<? extends ZipEntry> it = z.entries(); it.hasMoreElements(); )
+                    found |= userPath(it.nextElement().getName()) != null;
+                if (!found)
+                    throw new IOException(t("o zip nao tem a pasta userdata", "the zip has no userdata folder"));
                 // copia do save atual, caso o importado seja o errado
                 writeSave(new FileOutputStream(new File(getExternalFilesDir(null), "save_backup.zip")));
                 String root = saveDir().getCanonicalPath() + File.separator;
                 java.util.Enumeration<? extends ZipEntry> all = z.entries();
                 while (all.hasMoreElements()) {
                     ZipEntry e = all.nextElement();
-                    if (e.isDirectory() || !e.getName().startsWith("userdata/")) continue;
-                    File f = new File(getExternalFilesDir(null), e.getName());
+                    final String rel = userPath(e.getName());
+                    if (e.isDirectory() || rel == null) continue;
+                    File f = new File(saveDir(), rel);
                     if (!f.getCanonicalPath().startsWith(root)) throw new IOException("zip");
                     f.getParentFile().mkdirs();
                     try (InputStream in = z.getInputStream(e); OutputStream out = new FileOutputStream(f)) {
@@ -1418,6 +1431,10 @@ edit("runtime/overrides.cpp", "        uint32_t n = std::min(ld32(c->r[0] + kMen
             host_log("[charselect] sem SASRT+: " + std::to_string(all) + " espacos, " + std::to_string(n) + " mantidos\n");
         }
 ''')
+
+# ---- sem SASRT+: bloqueado mantem o retrato normal (a silhueta preta so existe no SASRT+) ----
+edit("runtime/overrides.cpp", "if (img != ld32(eco + kEconImage) || !lk)\n",
+     "if (img != ld32(eco + kEconImage) || !lk || host_config().addon_file.empty())\n")
 
 # ---- teste de shaders e resolucao dentro do jogo ----
 _JV = _J  # LauncherActivity.java
@@ -2342,7 +2359,7 @@ std::vector<Iface> ifaces() {
 // VPN (ZeroTier usa tun) antes do Wi-Fi/ponto de acesso, e estes antes da rede movel
 int rank(const std::string& n) {
     if (n.rfind("tun", 0) == 0 || n.rfind("zt", 0) == 0) return 0;
-    if (n.rfind("wlan", 0) == 0 || n.rfind("ap", 0) == 0 || n.rfind("swlan", 0) == 0 || n.rfind("eth", 0) == 0) return 1;
+    if (n.rfind("wlan", 0) == 0 || n.rfind("ap", 0) == 0 || n.rfind("swlan", 0) == 0 || n.rfind("eth", 0) == 0 || n.rfind("bt", 0) == 0) return 1;
     return 2;
 }
 ssize_t send(int s, const void* data, size_t n, int flags, const sockaddr_in& to) {
@@ -2465,7 +2482,7 @@ _MAN = "platform/android/AndroidManifest.xml"
 edit(_MAN, '    <uses-permission android:name="android.permission.VIBRATE"/>\n',
      '    <uses-permission android:name="android.permission.VIBRATE"/>\n    <uses-permission android:name="android.permission.INTERNET"/>\n')
 edit(_J, '        box.addView(noFace);\n', r'''        box.addView(noFace);
-        toggle(box, t("Multiplayer LAN/VPN (teste)", "LAN/VPN multiplayer (test)"), "lan");
+        toggle(box, t("Multiplayer LAN/VPN/Bluetooth (teste)", "LAN/VPN/Bluetooth multiplayer (test)"), "lan");
         final android.widget.EditText peer = new android.widget.EditText(this);
         peer.setSingleLine(true);
         peer.setHint(t("IP do amigo na VPN (opcional)", "Friend's VPN IP (optional)"));
