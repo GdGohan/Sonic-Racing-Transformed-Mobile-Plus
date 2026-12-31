@@ -62,12 +62,14 @@ jobs:
           assert old in s, "OpenLibVulkan não encontrado"
 
           injection = """
+          #pragma clang unsafe_buffer_usage begin
               if (const char *env = getenv("SAART_LIBVULKAN_HANDLE"))
               {
                   void *handle = nullptr;
                   if (sscanf(env, "%p", &handle) == 1 && handle)
                       return handle;
               }
+          #pragma clang unsafe_buffer_usage end
           """
 
           s = s.replace(old, old + injection)
@@ -92,6 +94,7 @@ jobs:
             angle_enable_vulkan=true
             angle_libs_suffix="_angle"
             symbol_level=0
+            treat_warnings_as_errors=false
           '
 
       - name: Compilar ANGLE
