@@ -2,11 +2,30 @@ name: SASRT GdGohan Edition
 on:
   workflow_dispatch:
     inputs:
-      platform:
-        description: Plataforma
-        type: choice
-        default: android-arm64
-        options: [android-arm64, android-armv7, android-x86_64, ios, windows, linux, todas]
+      android-arm64:
+        description: android-arm64
+        type: boolean
+        default: true
+      android-armv7:
+        description: android-armv7
+        type: boolean
+        default: false
+      android-x86_64:
+        description: android-x86_64
+        type: boolean
+        default: false
+      ios:
+        description: ios
+        type: boolean
+        default: false
+      windows:
+        description: windows
+        type: boolean
+        default: false
+      linux:
+        description: linux
+        type: boolean
+        default: false
 
 jobs:
   plan:
@@ -16,10 +35,15 @@ jobs:
     steps:
       - id: m
         env:
-          P: ${{ inputs.platform }}
+          SEL: ${{ toJSON(inputs) }}
         run: |
           ALL='[{"platform":"android-arm64","os":"ubuntu-latest","abi":"arm64-v8a"},{"platform":"android-armv7","os":"ubuntu-latest","abi":"armeabi-v7a"},{"platform":"android-x86_64","os":"ubuntu-latest","abi":"x86_64"},{"platform":"ios","os":"macos-latest"},{"platform":"windows","os":"windows-latest"},{"platform":"linux","os":"ubuntu-latest"}]'
-          echo "matrix=$(echo "$ALL" | jq -c --arg p "$P" '{include: map(select($p=="todas" or .platform==$p))}')" >> "$GITHUB_OUTPUT"
+          MATRIX=$(echo "$ALL" | jq -c --argjson s "$SEL" '{include: map(select($s[.platform] | tostring == "true"))}')
+          if [ "$MATRIX" = '{"include":[]}' ]; then
+            echo "::error::Marque ao menos uma plataforma."
+            exit 1
+          fi
+          echo "matrix=$MATRIX" >> "$GITHUB_OUTPUT"
 
   build:
     needs: plan
