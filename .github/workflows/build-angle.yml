@@ -31,10 +31,12 @@ jobs:
             https://chromium.googlesource.com/chromium/tools/depot_tools.git
 
           export PATH="$PWD/depot_tools:$PATH"
+          echo "$PWD/depot_tools" >> "$GITHUB_PATH"
 
-          fetch --no-history angle
-
+          mkdir angle
           cd angle
+
+          fetch --nohooks --no-history angle
 
           echo "target_os = ['android']" >> .gclient
           gclient sync --no-history
