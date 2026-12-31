@@ -2574,32 +2574,35 @@ edit(_J, '        box.addView(noFace);\n', r'''        box.addView(noFace);
         box.setFocusableInTouchMode(true);
 ''')
 
-# ---- contencao do crash "call at 0x004e0f94 returned to 0x0f4e0f98" ----
-# A funcao 0x005626d0 voltou com o byte alto do endereco de retorno sujo. NAO corrige quem escreve na pilha:
-# restaura o retorno (e r4-r11) so nesse padrao e registra no log.
+# ---- crash do multiplayer: "call at 0x004e0f94 returned to 0x0f4e0f98" ----
+# Network_SetAvailableUpgrades (0x005626d0 = arquivo 0x5526d0 + 0x10000) marca um bit por upgrade num buffer de
+# 40 bytes na pilha (320 bits, o tamanho enviado pela rede) sem conferir o limite. Com mais de 320 upgrades,
+# os bits passam do buffer e sujam o endereco de retorno. Limita a contagem a 320 so durante essa funcao.
 edit("tools/lift_overrides.txt", "# guest address   name                                    why\n",
      "# guest address   name                                    why\n"
-     "0x005626d0        fn_005626d0                              contencao: retorno corrompido (overrides.cpp)\n")
+     "0x005626d0        _Z28Network_SetAvailableUpgradesv          limita o bitmask a 320 upgrades (overrides.cpp)\n")
 _p = root / "runtime/overrides.cpp"
-if "guard_005626d0" not in _p.read_text():
+if "upgrades_capped" not in _p.read_text():
     _p.write_text(_p.read_text() + r'''
 extern "C" {
 void fn_005626d0_orig(CPUState* c);
 extern void (*override_fn_005626d0)(CPUState* c);
 }
 namespace {
-void guard_005626d0(CPUState* c) {
-    const uint32_t lr = c->r[14], sp = c->r[13];
-    uint32_t saved[8];
-    std::memcpy(saved, &c->r[4], sizeof saved);
-    fn_005626d0_orig(c);
-    if (c->r[15] != lr && c->r[13] == sp && (c->r[15] & 0x00FFFFFFu) == (lr & 0x00FFFFFFu)) {
-        std::fprintf(stderr, "[guard] 005626d0: retorno %08x corrigido para %08x\n", c->r[15], lr);
-        std::memcpy(&c->r[4], saved, sizeof saved);
-        c->r[15] = lr;
+void upgrades_capped(CPUState* c) {
+    uint32_t p, mgr, n = 0;
+    std::memcpy(&p, g_guest_mem + 0x947448u, 4);  // GOT -> ponteiro global do gerenciador de upgrades
+    std::memcpy(&mgr, g_guest_mem + p, 4);
+    if (mgr) std::memcpy(&n, g_guest_mem + mgr + 0xa8, 4);
+    const uint32_t cap = 320;
+    if (n > cap) {
+        std::fprintf(stderr, "[upgrades] %u no total, enviando so os primeiros %u\n", n, cap);
+        std::memcpy(g_guest_mem + mgr + 0xa8, &cap, 4);
     }
+    fn_005626d0_orig(c);
+    if (n > cap) std::memcpy(g_guest_mem + mgr + 0xa8, &n, 4);
 }
-const bool guard_005626d0_on = (override_fn_005626d0 = guard_005626d0, true);
+const bool upgrades_capped_on = (override_fn_005626d0 = upgrades_capped, true);
 }  // namespace
 ''')
 
