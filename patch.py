@@ -2220,10 +2220,10 @@ edit(_J, '    static int rotation(Activity a) {', r'''    static final int PHOTO
     static int rotation(Activity a) {''')
 
 # o "Modo leve" virou o nivel Minimo em Graficos: tira a caixa antiga do menu
-_s = open(_J, encoding="utf-8").read()
+_s = (root / _J).read_text(encoding="utf-8")
 _old = '        toggle(box, t("Modo leve (aparelhos fracos)", "Light mode (slow devices)"), "lite");\n'
 assert _s.count(_old) == 1, "caixa do modo leve"
-open(_J, "w", encoding="utf-8").write(_s.replace(_old, ""))
+(root / _J).write_text(_s.replace(_old, ""), encoding="utf-8")
 
 # ---- foto no cartao de licenca: o jogo ja pede a foto ao Java (SumoUser_Platform::CreateProfilePicture) ----
 # Responde GetProfilePictureInformation / GetProfilePicture com o avatar.rgba (256x256) gravado pelo launcher.
@@ -2297,6 +2297,7 @@ _LAN = r'''// LAN: so UDP/IPv4, e so quando SAART_LAN existe. Sem isso os socket
 #include <cerrno>
 #include <cstdlib>
 #include <fcntl.h>
+#include <linux/sockios.h>
 #include <net/if.h>
 #include <netinet/in.h>
 #include <sys/ioctl.h>
