@@ -3514,3 +3514,61 @@ edit(_MAN, '        <activity android:name=".LauncherActivity$Game"',
      '            android:theme="@android:style/Theme.DeviceDefault"/>\n'
      '        <activity android:name=".LauncherActivity$Game"')
 print("patch.py: mod loader e multiplayer ok")
+
+# ---- graficos: VSync, limitador de quadros e mais ajustes na pagina do launcher ----
+import re
+edit("runtime/host_config.h", "    bool vsync = false;", "    bool frame_limit = false;  // Android: segura cada quadro por 1 / race_fps nas corridas\n    bool vsync = false;")
+_GL = "runtime/gles_host.cpp"
+edit(_GL, "        {\n            PerfScope swap_(kPerfSwap);\n",
+     r'''        if (host_config().frame_limit && host_config().racing_now && host_config().race_fps >= 20.0f) {
+            // limitador: quadros em intervalos iguais (o passo da fisica ja e 1 / race_fps)
+            static std::chrono::steady_clock::time_point next;
+            const auto period = std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+                std::chrono::duration<double>(1.0 / host_config().race_fps));
+            const auto now = std::chrono::steady_clock::now();
+            next += period;
+            if (next < now || next > now + period) next = now;  // atrasado ou primeiro quadro: nao acumula
+            else std::this_thread::sleep_until(next);
+        }
+        {
+            PerfScope swap_(kPerfSwap);
+''')
+_s = (root / _GL).read_text(encoding="utf-8")
+if "#include <thread>" not in _s:
+    (root / _GL).write_text(_s.replace("#include <", "#include <thread>\n#include <", 1), encoding="utf-8")
+
+edit(_M, '        cfg.save_value = nullptr;  // quem manda e a pagina do launcher\n',
+     r'''        cfg.vsync = g("vsync", 0) != 0;
+        cfg.frame_limit = g("limite", 0) != 0;
+        cfg.fsr_sharpness = g("nitidez", cfg.fsr_sharpness);
+        cfg.bloom_strength = g("forcabloom", cfg.bloom_strength);
+        cfg.contact_shade = full && g("contato", 1) != 0;
+        cfg.dbg_live_lights = full && g("lampadas", 1) != 0;
+        cfg.water_waves = g("ondas", cfg.water_waves);
+        cfg.save_value = nullptr;  // quem manda e a pagina do launcher
+''')
+
+_s = (root / _J).read_text(encoding="utf-8")
+if '{"vsync",' not in _s:
+    _rows = '''        {"vsync", "VSync", "VSync", "0:Off|1:On"},
+        {"limite", "Limitador de quadros (usa o FPS escolhido)", "Frame limiter (uses the chosen FPS)", "0:Off|1:On"},
+        {"nitidez", "Nitidez do FSR", "FSR sharpness", "0:0%|0.5:50%|1:100%"},
+        {"forcabloom", "Intensidade do brilho", "Bloom strength", "0.25:25%|0.5:50%|0.75:75%|1:100%"},
+        {"contato", "Sombra sob os karts (só luz PC)", "Shade under karts (PC light only)", "0:Off|1:On"},
+        {"lampadas", "Luzes dinâmicas (só luz PC)", "Dynamic lights (PC light only)", "0:Off|1:On"},
+        {"ondas", "Ondas da água do PC", "PC water swells", "0:Off|1:100%|2:200%"},
+'''
+    _a = _s.index("    static final String[][] GFX = {")
+    _b = _s.index("\n    };\n", _a) + 1
+    _s = _s[:_b] + _rows + _s[_b:]
+    # cada nivel / perfil ganha os valores das linhas novas, na mesma ordem
+    _a = _s.index("    static final String[][] PRESETS = {")
+    _b = _s.index("\n    };\n", _a)
+    _block, _n = re.subn(r'("[01](?: [0-9.]+){18})"\}', r'\1 0 0 1 0.5 1 1 2"}', _s[_a:_b])
+    assert _n >= 10 and _n == _s[_a:_b].count('{"'), "perfis de graficos mudaram"
+    _s = _s[:_a] + _block + _s[_b:]
+    _old = '{"aa", "Efeitos", "Effects"},'
+    assert _s.count(_old) == 1, "secoes de graficos"
+    _s = _s.replace(_old, _old + ' {"vsync", "Quadros e extras", "Frames and extras"},')
+    (root / _J).write_text(_s, encoding="utf-8")
+print("patch.py: graficos (vsync e limitador) ok")
