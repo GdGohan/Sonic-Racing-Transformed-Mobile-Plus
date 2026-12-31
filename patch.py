@@ -1194,7 +1194,7 @@ MANIFEST = '''<?xml version="1.0" encoding="utf-8"?>
     <uses-permission android:name="android.permission.VIBRATE"/>
     <uses-feature android:glEsVersion="0x00020000" android:required="true"/>
     <application android:label="SASRT GdGohan Edition" android:hasCode="true" android:icon="@mipmap/ic_launcher" android:isGame="true"
-        android:allowAudioPlaybackCapture="true" android:maxAspectRatio="4.0" android:isGame="true"
+        android:allowAudioPlaybackCapture="true" android:maxAspectRatio="4.0"
         android:extractNativeLibs="true">
         <meta-data android:name="android.max_aspect" android:value="4.0"/>
         <activity android:name=".LauncherActivity" android:exported="true"
@@ -2964,24 +2964,7 @@ elif 'std::getenv("SAART_LANGUAGE")' not in _ndk_text:
     sys.exit("patch.py: implementacao fixa de AConfiguration nao encontrada")
 _ndk_path.write_text(_ndk_text, encoding="utf-8")
 
-# ---- correcoes finais: multiplayer real e apresentacao de frames ----
-_QR = "runtime/quick_race.cpp"
-_qr_path = root / _QR
-_qr_text = _qr_path.read_text(encoding="utf-8")
-# LAN nao pode passar pelo override que libera o botao apenas para Quick Race.
-_qr_text = _qr_text.replace(
-    'if (!g_in_tap && !std::getenv("SAART_LAN")) return fn_004c0398_orig(c);',
-    'if (!g_in_tap || std::getenv("SAART_LAN")) return fn_004c0398_orig(c);', 1)
-# Corrige tanto a versao original quanto a variante que o proprio patch.py injeta.
-import re
-_qr_text, _n = re.subn(
-    r'(void quick_race_tap\(CPUState\* c\) \{\n\s*if \(c->r\[1\] != kBubbleArea\) return fn_004c03c8_orig\(c\);\n)\s*if \(std::getenv\("SAART_LAN"\)\) \{.*?\n\s*\}\n(?=\s*if \(finished_races\(\)\.empty\(\)\))',
-    r'\1    if (std::getenv("SAART_LAN")) {\n        host_log("[multiplayer] toque encaminhado ao menu original\\n");\n        return fn_004c03c8_orig(c);\n    }\n',
-    _qr_text, count=1, flags=re.S)
-if _n == 0 and 'host_log("[multiplayer] toque encaminhado ao menu original' not in _qr_text:
-    sys.exit("patch.py: nao foi possivel corrigir o encaminhamento de quick_race_tap")
-_qr_path.write_text(_qr_text, encoding="utf-8")
-
+# ---- correcoes finais: apresentacao de frames ----
 # Nao suprimir eglSwapBuffers em frames classificados como repetidos.
 _GL = "runtime/gles_host.cpp"
 _gl_path = root / _GL
@@ -3005,68 +2988,529 @@ if _anchor in _m_text and _log not in _m_text:
 _m_path.write_text(_m_text, encoding="utf-8")
 print("patch.py: correcoes finais aplicadas (multiplayer e frame presentation)")
 
-# ---- fallback individual de recursos STZ: variante localizada ausente usa a entrada EN ----
-# O alias e criado na tabela central do OBB virtual; o payload original permanece intacto.
-_OBB_OVERLAY = "runtime/obb_overlay.cpp"
-_obb_path = root / _OBB_OVERLAY
-_obb_text = _obb_path.read_text(encoding="utf-8")
-_obb_anchor = "    size_t count = kept + m->add.entries.size() - markers;\n"
-_obb_fallback = r'''    // Fallback por arquivo: se a variante selecionada nao existir, expor a EN correspondente.
-    // Nao altera SAART_GAME_LANGUAGE nem substitui arquivos localizados ja existentes.
-    size_t aliases = 0;
-    const char* selected_language = std::getenv("SAART_GAME_LANGUAGE");
-    std::string language = selected_language ? selected_language : "";
-    if (!language.empty() && language != "EN" && language != "auto") {
-        static const std::set<std::string> supported = {"CH", "RU", "PT", "SP", "JP", "FR", "GE", "IT", "KO"};
-        if (supported.count(language)) {
-            const std::string suffix = language == "PT" ? "PO" : language;
-            std::set<std::string> effective_names;
-            std::map<std::string, std::pair<const Zip*, size_t>> english_entries;
-            for (const auto& e : m->obb.entries) {
-                if (replaced.count(e.first) || deleted.count(e.first)) continue;
-                effective_names.insert(e.first);
-                if (e.first.size() >= 7 && e.first.compare(e.first.size() - 7, 7, "_EN.stz") == 0)
-                    english_entries[e.first] = {&m->obb, e.second};
+# ---- multiplayer com SASRT+: o Finish do menu ainda desviava o balao para a Corrida Rapida ----
+# Liberar o toque e o rotulo nao bastava: com corridas ja concluidas no save (o caso do SASRT+), main_finish
+# escolhia um evento do World Tour e largava direto.
+edit(_QR, '    const std::vector<uint32_t> races = finished_races(), racers = owned_racers(c);\n',
+     '    if (std::getenv("SAART_LAN")) return fn_004c3d80_orig(c);  // multiplayer original\n'
+     '    const std::vector<uint32_t> races = finished_races(), racers = owned_racers(c);\n')
+
+# ---- mod loader: arquivos avulsos por cima do OBB (e do SASRT+) ----
+# O launcher junta os mods ativos em mods/mods.zip; o jogo ve OBB + SASRT+ + mods como um so OBB.
+# Nada e reescrito no OBB nem no SAARTplus.zip.
+_OV = "runtime/obb_overlay.cpp"
+_s = (root / _OV).read_text(encoding="utf-8")
+if "SAART_MODS" not in _s:
+    _a = _s.index("class Merged : public ObbView {")
+    _b = _s.index("namespace {\nbool zip_read(")
+    _s = _s[:_a] + r'''class Merged : public ObbView {
+public:
+    std::vector<std::unique_ptr<Zip>> layers;  // [0] = OBB; depois SASRT+ e mods (o ultimo vence)
+    std::vector<uint64_t> base;                // onde comecam os dados de cada camada
+    std::vector<uint8_t> tail;                 // diretorio central novo + fim, a partir de base_tail
+    uint64_t base_tail = 0;
+    std::mutex mu;
+
+    uint64_t size() const override { return base_tail + tail.size(); }
+    size_t read(uint64_t pos, void* dst, size_t n) override {
+        std::lock_guard<std::mutex> lk(mu);
+        uint8_t* out = (uint8_t*)dst;
+        size_t done = 0;
+        while (done < n && pos < size()) {
+            size_t k;
+            if (pos < base_tail) {
+                size_t i = layers.size() - 1;
+                while (pos < base[i]) --i;
+                const uint64_t end = base[i] + layers[i]->cd_offset;
+                k = (size_t)std::min<uint64_t>(n - done, end - pos);
+                std::fseek(layers[i]->f, (long)(pos - base[i]), SEEK_SET);
+                k = std::fread(out + done, 1, k, layers[i]->f);
+            } else {
+                k = (size_t)std::min<uint64_t>(n - done, size() - pos);
+                std::memcpy(out + done, &tail[(size_t)(pos - base_tail)], k);
             }
-            for (const auto& e : m->add.entries) {
-                if (e.first.compare(0, kDeletePrefix.size(), kDeletePrefix) == 0) continue;
-                effective_names.insert(e.first);
-                if (e.first.size() >= 7 && e.first.compare(e.first.size() - 7, 7, "_EN.stz") == 0)
-                    english_entries[e.first] = {&m->add, e.second};
+            if (k == 0) break;
+            done += k;
+            pos += k;
+        }
+        g_obb_bytes.fetch_add(done, std::memory_order_relaxed);
+        return done;
+    }
+    ~Merged() override {
+        for (auto& z : layers)
+            if (z->f) std::fclose(z->f);
+    }
+};
+
+}  // namespace
+
+uint64_t obb_bytes_read() { return g_obb_bytes.load(std::memory_order_relaxed); }
+
+std::shared_ptr<ObbView> ObbView::open(const std::string& obb_path, const std::string& addon_path) {
+    std::vector<std::string> extra;
+    const char* mods = std::getenv("SAART_MODS");
+    for (const std::string& p : {addon_path, std::string(mods ? mods : "")}) {
+        if (p.empty()) continue;
+        if (FILE* probe = std::fopen(p.c_str(), "rb")) std::fclose(probe), extra.push_back(p);
+    }
+    if (extra.empty()) return nullptr;  // sem SASRT+ nem mods: o OBB puro
+    auto m = std::make_shared<Merged>();
+    auto obb = std::make_unique<Zip>();
+    const bool obb_ok = obb->load(obb_path);
+    const std::string obb_error = obb->error;
+    m->layers.push_back(std::move(obb));
+    if (!obb_ok) {
+        host_log("[obb] " + obb_path + ": " + obb_error + "; nothing merged\n");
+        return nullptr;
+    }
+    m->base.push_back(0);
+    for (const std::string& p : extra) {
+        auto z = std::make_unique<Zip>();
+        if (!z->load(p)) {
+            host_log("[obb] " + p + ": " + z->error + "; not merged\n");
+            if (z->f) std::fclose(z->f);
+            continue;
+        }
+        m->base.push_back(m->base.back() + m->layers.back()->cd_offset);
+        m->layers.push_back(std::move(z));
+    }
+    if (m->layers.size() == 1) return nullptr;
+    m->base_tail = m->base.back() + m->layers.back()->cd_offset;
+    static const std::string kDeletePrefix = "SAARTPLUS_DELETE/";
+    const auto marker = [](const std::string& n) { return n.compare(0, kDeletePrefix.size(), kDeletePrefix) == 0; };
+    std::map<std::string, size_t> winner;  // nome -> camada que entrega o arquivo
+    for (size_t i = 0; i < m->layers.size(); ++i) {
+        for (auto& e : m->layers[i]->entries)
+            if (marker(e.first)) winner.erase(e.first.substr(kDeletePrefix.size()));
+        for (auto& e : m->layers[i]->entries)
+            if (!marker(e.first)) winner[e.first] = i;
+    }
+    size_t count = 0, added = 0;
+    for (size_t i = 0; i < m->layers.size(); ++i) {
+        Zip& z = *m->layers[i];
+        for (auto& e : z.entries) {
+            auto w = winner.find(e.first);
+            if (w == winner.end() || w->second != i) continue;
+            const size_t n = z.record_size(e.second), at = m->tail.size();
+            m->tail.insert(m->tail.end(), z.cd.begin() + (long)e.second, z.cd.begin() + (long)(e.second + n));
+            const uint64_t off = u32(&m->tail[at + 42]) + m->base[i];
+            if (off > 0xffffffffull) {
+                host_log("[obb] merged OBB would pass 4 GiB; nothing merged\n");
+                return nullptr;
             }
-            for (const auto& item : english_entries) {
-                std::string localized = item.first;
-                localized.replace(localized.size() - 7, 7, "_" + suffix + ".stz");
-                if (effective_names.count(localized)) continue;
-                const Zip& source = *item.second.first;
-                const size_t source_at = item.second.second;
-                const size_t source_size = source.record_size(source_at);
-                const size_t alias_at = m->tail.size();
-                m->tail.insert(m->tail.end(), source.cd.begin() + (long)source_at,
-                               source.cd.begin() + (long)(source_at + source_size));
-                const size_t old_name_len = u16(&m->tail[alias_at + 28]);
-                const size_t extra_len = u16(&m->tail[alias_at + 30]);
-                const size_t comment_len = u16(&m->tail[alias_at + 32]);
-                if (localized.size() > 0xffff || 46 + old_name_len + extra_len + comment_len != source_size) {
-                    m->tail.resize(alias_at);
-                    continue;
-                }
-                m->tail.erase(m->tail.begin() + (long)(alias_at + 46),
-                              m->tail.begin() + (long)(alias_at + 46 + old_name_len));
-                m->tail.insert(m->tail.begin() + (long)(alias_at + 46), localized.begin(), localized.end());
-                put16(&m->tail[alias_at + 28], (uint16_t)localized.size());
-                effective_names.insert(localized);
-                ++aliases;
-            }
-            if (aliases) host_log("[obb] language fallback: " + std::to_string(aliases) +
-                                  " missing " + language + " STZ entries mapped to English\n");
-        } else {
-            host_log("[obb] language fallback skipped: unsupported language code " + language + "\n");
+            put32(&m->tail[at + 42], (uint32_t)off);
+            ++count;
+            if (i) ++added;
         }
     }
-    size_t count = kept + m->add.entries.size() - markers + aliases;
-'''
-if "language fallback: " not in _obb_text:
-    if _obb_text.count(_obb_anchor) != 1:
-        sys.exit("patch.py: ponto de fallback STZ nao encontrado em runtime/obb_overlay.cpp")
-    _obb_path.write_text(_obb_text.replace(_obb_anchor, _obb_fallback, 1), encoding="utf-8")
+    // Fallback de idioma: se a variante _XX.stz nao existir, expor a _EN no nome dela.
+    size_t aliases = 0;
+    const char* selected = std::getenv("SAART_GAME_LANGUAGE");
+    const std::string language = selected ? selected : "";
+    static const std::set<std::string> supported = {"CH", "RU", "PT", "SP", "JP", "FR", "GE", "IT", "KO"};
+    if (supported.count(language)) {
+        const std::string suffix = language == "PT" ? "PO" : language;  // mesmo tamanho de "EN"
+        for (const auto& w : winner) {
+            const std::string& en = w.first;
+            if (en.size() < 7 || en.compare(en.size() - 7, 7, "_EN.stz") != 0) continue;
+            const std::string local = en.substr(0, en.size() - 7) + "_" + suffix + ".stz";
+            if (local.size() != en.size() || winner.count(local)) continue;
+            Zip& z = *m->layers[w.second];
+            for (auto& e : z.entries) {
+                if (e.first != en) continue;
+                const size_t n = z.record_size(e.second), at = m->tail.size();
+                m->tail.insert(m->tail.end(), z.cd.begin() + (long)e.second, z.cd.begin() + (long)(e.second + n));
+                std::memcpy(&m->tail[at + 46], local.data(), local.size());
+                put32(&m->tail[at + 42], (uint32_t)(u32(&m->tail[at + 42]) + m->base[w.second]));
+                ++aliases;
+                break;
+            }
+        }
+        if (aliases) host_log("[obb] language fallback: " + std::to_string(aliases) + " " + language + " STZ mapped to English\n");
+    }
+    count += aliases;
+    const uint64_t cd_size = m->tail.size();
+    if (count > 0xfffe || m->base_tail + cd_size + 22 > 0xffffffffull) {
+        host_log("[obb] merged OBB too large for a 32-bit zip; nothing merged\n");
+        return nullptr;
+    }
+    uint8_t eocd[22] = {};
+    put32(eocd, 0x06054b50);
+    put16(eocd + 8, (uint16_t)count);
+    put16(eocd + 10, (uint16_t)count);
+    put32(eocd + 12, (uint32_t)cd_size);
+    put32(eocd + 16, (uint32_t)m->base_tail);
+    m->tail.insert(m->tail.end(), eocd, eocd + 22);
+    char b[200];
+    std::snprintf(b, sizeof b, "[obb] merged %zu layers: %zu files from SASRT+/mods, %zu from the OBB (%.1f MB)\n",
+                  m->layers.size(), added, count - added - aliases, (double)m->size() / 1e6);
+    host_log(b);
+    return m;
+}
+
+''' + _s[_b:]
+    # arquivos que o port le direto (data/hd/saartplus/...): o mod tambem vence
+    for _old, _new in (
+            ('    static bool tried = false;\n    std::lock_guard<std::mutex> lk(mu);\n    if (!tried) {\n        tried = true;\n',
+             '    static bool tried = false;\n    static Zip* mod = nullptr;\n    std::lock_guard<std::mutex> lk(mu);\n'
+             '    if (!tried) {\n        tried = true;\n'
+             '        if (const char* p = std::getenv("SAART_MODS")) {\n'
+             '            mod = new Zip;\n'
+             '            if (!mod->load(p)) { if (mod->f) std::fclose(mod->f); delete mod; mod = nullptr; }\n'
+             '        }\n'),
+            ('    if (zip_read(tune, name, out)) return true;\n',
+             '    if (zip_read(mod, name, out)) return true;\n    if (zip_read(tune, name, out)) return true;\n')):
+        assert _s.count(_old) == 1, _old
+        _s = _s.replace(_old, _new)
+    _s = _s.replace('#include <cstdio>\n', '#include <cstdio>\n#include <cstdlib>\n', 1)
+    (root / _OV).write_text(_s, encoding="utf-8")
+
+edit(_M, '    A::set_text_rasterizer(rasterize);\n',
+     '    A::set_text_rasterizer(rasterize);\n    setenv("SAART_MODS", (base + "/mods/mods.zip").c_str(), 1);\n')
+
+# tela de mods no launcher
+edit(_J, '        box.addView(gfx);\n', '''        box.addView(gfx);
+        Button modsButton = new Button(this);
+        modsButton.setText("Mods");
+        modsButton.setOnClickListener(v -> startActivity(new Intent(this, Mods.class)));
+        box.addView(modsButton);
+''')
+
+edit(_J, '    File original() {', r'''    /** Mods: importar, ordenar por prioridade e aplicar. Cada mod e uma pasta em mods/. */
+    public static class Mods extends Activity {
+        private static final int ZIP = 1, FOLDER = 2;
+
+        private interface Job { String run() throws Exception; }
+
+        private File root, mods;
+        private final java.util.List<String> order = new java.util.ArrayList<>();  // "+nome" ou "-nome", o de cima vence
+        private LinearLayout page;
+        private boolean busy;
+
+        @Override protected void onCreate(Bundle state) {
+            super.onCreate(state);
+            root = getExternalFilesDir(null);
+            mods = new File(root, "mods");
+            mods.mkdirs();
+            page = new LinearLayout(this);
+            page.setOrientation(LinearLayout.VERTICAL);
+            page.setPadding(48, 48, 48, 48);
+            ScrollView scroll = new ScrollView(this);
+            scroll.setFitsSystemWindows(true);
+            scroll.addView(page);
+            setContentView(scroll);
+            load();
+        }
+
+        private void load() {
+            order.clear();
+            try (java.io.BufferedReader r = new java.io.BufferedReader(new java.io.InputStreamReader(
+                    new java.io.FileInputStream(new File(mods, "order.txt")), "UTF-8"))) {
+                for (String l; (l = r.readLine()) != null; )
+                    if (l.length() > 1 && new File(mods, l.substring(1)).isDirectory()) order.add(l);
+            } catch (IOException e) { /* primeira vez */ }
+            File[] found = mods.listFiles();  // pastas copiadas na mao tambem valem
+            if (found != null)
+                for (File f : found)
+                    if (f.isDirectory() && !order.contains("+" + f.getName()) && !order.contains("-" + f.getName()))
+                        order.add(0, "+" + f.getName());
+            show();
+        }
+
+        private void save() {
+            try (java.io.Writer w = new java.io.OutputStreamWriter(new FileOutputStream(new File(mods, "order.txt")), "UTF-8")) {
+                for (String l : order) w.write(l + "\n");
+            } catch (IOException e) {
+                message(e.toString());
+            }
+        }
+
+        private Button button(String text, Runnable then) {
+            Button b = new Button(this);
+            b.setText(text);
+            b.setOnClickListener(v -> then.run());
+            return b;
+        }
+
+        private void show() {
+            page.removeAllViews();
+            TextView help = new TextView(this);
+            help.setText(t("O mod de cima tem prioridade. Depois de mudar algo, toque em Aplicar.\nEstrutura: os mesmos caminhos do OBB (data/...).",
+                    "The top mod has priority. After any change, tap Apply.\nLayout: the same paths as in the OBB (data/...)."));
+            page.addView(help);
+            page.addView(button(t("Importar .zip", "Import .zip"), () -> pick(ZIP)));
+            page.addView(button(t("Importar pasta", "Import folder"), () -> pick(FOLDER)));
+            for (int i = 0; i < order.size(); i++) {
+                final int at = i;
+                final String name = order.get(i).substring(1);
+                LinearLayout row = new LinearLayout(this);
+                CheckBox on = new CheckBox(this);
+                on.setText(name);
+                on.setChecked(order.get(i).startsWith("+"));
+                on.setOnCheckedChangeListener((v, is) -> {
+                    order.set(at, (is ? "+" : "-") + name);
+                    save();
+                });
+                row.addView(on, new LinearLayout.LayoutParams(0, -2, 1));
+                row.addView(button("↑", () -> move(at, -1)), new LinearLayout.LayoutParams(130, -2));
+                row.addView(button("↓", () -> move(at, 1)), new LinearLayout.LayoutParams(130, -2));
+                row.addView(button("X", () -> new android.app.AlertDialog.Builder(this)
+                        .setMessage(t("Apagar ", "Delete ") + name + "?")
+                        .setPositiveButton(t("Apagar", "Delete"), (d, w) -> run(() -> {
+                            delete(new File(mods, name));
+                            return t("Apagado. Toque em Aplicar.", "Deleted. Tap Apply.");
+                        }))
+                        .setNegativeButton(t("Cancelar", "Cancel"), null).show()), new LinearLayout.LayoutParams(130, -2));
+                page.addView(row);
+            }
+            page.addView(button(t("Aplicar", "Apply"), () -> {
+                save();
+                run(this::apply);
+            }));
+        }
+
+        private void move(int at, int by) {
+            if (at + by < 0 || at + by >= order.size()) return;
+            java.util.Collections.swap(order, at, at + by);
+            save();
+            show();
+        }
+
+        /** Nomes das entradas do OBB e do SASRT+, por caminho em minusculas e tambem pelo "data/..." interno. */
+        private java.util.Map<String, java.util.Set<String>> known() throws IOException {
+            File original = new File(root, "original");
+            java.util.List<File> zips = new java.util.ArrayList<>();
+            File[] obbs = new File(original, "obb").listFiles();
+            if (obbs != null)
+                for (File f : obbs)
+                    if (f.getName().toLowerCase(Locale.ROOT).endsWith(".obb")) zips.add(f);
+            if (zips.isEmpty()) throw new IOException(t("importe o OBB primeiro", "import the OBB first"));
+            for (String n : new String[] {"SAARTplus.zip", "SAARTplus_tune.zip"})
+                if (new File(original, n).isFile()) zips.add(new File(original, n));
+            java.util.Map<String, java.util.Set<String>> known = new java.util.HashMap<>();
+            for (File f : zips) {
+                try (ZipFile z = new ZipFile(f)) {
+                    for (java.util.Enumeration<? extends ZipEntry> it = z.entries(); it.hasMoreElements(); ) {
+                        String exact = it.nextElement().getName(), low = exact.toLowerCase(Locale.ROOT);
+                        if (exact.endsWith("/") || exact.startsWith("SAARTPLUS_DELETE/")) continue;
+                        alias(known, low, exact);
+                        for (String head : new String[] {"data/common/", "data/hd/"})
+                            if (low.startsWith(head + "data/")) alias(known, low.substring(head.length()), exact);
+                    }
+                }
+            }
+            return known;
+        }
+
+        private static void alias(java.util.Map<String, java.util.Set<String>> map, String key, String exact) {
+            java.util.Set<String> s = map.get(key);
+            if (s == null) map.put(key, s = new java.util.LinkedHashSet<>());
+            s.add(exact);
+        }
+
+        private static void walk(File folder, String prefix, java.util.Map<String, File> into) {
+            File[] all = folder.listFiles();
+            if (all == null) return;
+            for (File f : all) {
+                if (f.isDirectory()) walk(f, prefix + f.getName() + "/", into);
+                else into.put(prefix + f.getName(), f);
+            }
+        }
+
+        private String apply() throws IOException {
+            java.util.Map<String, java.util.Set<String>> known = known();
+            java.util.Map<String, File> chosen = new java.util.LinkedHashMap<>();  // entrada -> arquivo do mod
+            java.util.List<String> added = new java.util.ArrayList<>(), ignored = new java.util.ArrayList<>();
+            int replaced = 0;
+            for (String line : order) {  // o primeiro a pedir um arquivo fica com ele
+                if (!line.startsWith("+")) continue;
+                java.util.Map<String, File> own = new java.util.TreeMap<>();
+                walk(new File(mods, line.substring(1)), "", own);
+                for (java.util.Map.Entry<String, File> e : own.entrySet()) {
+                    String path = e.getKey(), low = "/" + path.toLowerCase(Locale.ROOT);
+                    int data = low.indexOf("/data/");  // a pasta que embrulha o mod fica de fora
+                    if (data < 0) {
+                        ignored.add(path);
+                        continue;
+                    }
+                    String wanted = path.substring(data);
+                    java.util.Set<String> targets = known.get(wanted.toLowerCase(Locale.ROOT));
+                    if (targets == null) {
+                        if (!chosen.containsKey(wanted)) {
+                            chosen.put(wanted, e.getValue());
+                            added.add(wanted);
+                        }
+                        continue;
+                    }
+                    for (String target : targets) {
+                        if (chosen.containsKey(target)) continue;
+                        chosen.put(target, e.getValue());
+                        replaced++;
+                    }
+                }
+            }
+            File zip = new File(mods, "mods.zip"), part = new File(mods, "mods.zip.part");
+            if (chosen.isEmpty()) {
+                if (zip.exists() && !zip.delete()) throw new IOException("delete");
+            } else {
+                byte[] buf = new byte[1 << 16];
+                // sem compressao: o port le direto os arquivos soltos dele
+                try (java.util.zip.ZipOutputStream z = new java.util.zip.ZipOutputStream(
+                        new java.io.BufferedOutputStream(new FileOutputStream(part)))) {
+                    for (java.util.Map.Entry<String, File> e : chosen.entrySet()) {
+                        java.util.zip.CRC32 crc = new java.util.zip.CRC32();
+                        long size = 0;
+                        try (InputStream in = new java.io.FileInputStream(e.getValue())) {
+                            for (int n; (n = in.read(buf)) > 0; size += n) crc.update(buf, 0, n);
+                        }
+                        ZipEntry entry = new ZipEntry(e.getKey());
+                        entry.setMethod(ZipEntry.STORED);
+                        entry.setSize(size);
+                        entry.setCompressedSize(size);
+                        entry.setCrc(crc.getValue());
+                        z.putNextEntry(entry);
+                        try (InputStream in = new java.io.FileInputStream(e.getValue())) {
+                            for (int n; (n = in.read(buf)) > 0; ) z.write(buf, 0, n);
+                        }
+                        z.closeEntry();
+                    }
+                }
+                if (!part.renameTo(zip)) throw new IOException("rename");
+            }
+            StringBuilder s = new StringBuilder(t("Substituídos: ", "Replaced: ") + replaced
+                    + t("\nNovos: ", "\nNew: ") + added.size() + t("\nIgnorados (fora de data/): ", "\nIgnored (not under data/): ") + ignored.size());
+            added.addAll(ignored);
+            for (int i = 0; i < added.size() && i < 8; i++) s.append("\n  ").append(added.get(i));
+            return s.toString();
+        }
+
+        static void delete(File file) {
+            File[] all = file.listFiles();
+            if (all != null) for (File f : all) delete(f);
+            file.delete();
+        }
+
+        private void message(String text) {
+            new android.app.AlertDialog.Builder(this).setMessage(text).setPositiveButton("OK", null).show();
+        }
+
+        /** Trabalho longo fora da tela; o jogo nao pode estar rodando enquanto os arquivos mudam. */
+        private void run(Job job) {
+            if (busy) return;
+            busy = true;
+            android.app.ActivityManager manager = (android.app.ActivityManager) getSystemService(ACTIVITY_SERVICE);
+            java.util.List<android.app.ActivityManager.RunningAppProcessInfo> running = manager.getRunningAppProcesses();
+            if (running != null)
+                for (android.app.ActivityManager.RunningAppProcessInfo p : running)
+                    if (p.processName.endsWith(":game")) android.os.Process.killProcess(p.pid);
+            final android.app.AlertDialog wait = new android.app.AlertDialog.Builder(this)
+                    .setMessage(t("Trabalhando... não feche.", "Working... do not close.")).setCancelable(false).show();
+            getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+            new Thread(() -> {
+                String result;
+                try {
+                    result = job.run();
+                } catch (Exception e) {
+                    result = t("Falhou: ", "Failed: ") + e.getMessage();
+                }
+                final String text = result;
+                runOnUiThread(() -> {
+                    busy = false;
+                    if (isDestroyed()) return;
+                    wait.dismiss();
+                    getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+                    load();
+                    message(text);
+                });
+            }).start();
+        }
+
+        private void pick(int what) {
+            Intent intent = new Intent(what == ZIP ? Intent.ACTION_OPEN_DOCUMENT : Intent.ACTION_OPEN_DOCUMENT_TREE);
+            if (what == ZIP) intent.addCategory(Intent.CATEGORY_OPENABLE).setType("*/*");
+            startActivityForResult(intent, what);
+        }
+
+        private String nameOf(Uri uri) {
+            try (Cursor c = getContentResolver().query(uri, new String[] {OpenableColumns.DISPLAY_NAME}, null, null, null)) {
+                if (c != null && c.moveToFirst())
+                    return c.getString(0).replaceAll("(?i)\\.zip$", "").replaceAll("[/\\\\\\n]", "_");
+            }
+            return "mod";
+        }
+
+        @Override protected void onActivityResult(int what, int result, Intent data) {
+            if (result != RESULT_OK || data == null || data.getData() == null) return;
+            final Uri uri = data.getData();
+            run(() -> {
+                Uri top = what == FOLDER ? android.provider.DocumentsContract.buildDocumentUriUsingTree(
+                        uri, android.provider.DocumentsContract.getTreeDocumentId(uri)) : uri;
+                String name = nameOf(top).replaceFirst("^\\.+", "");
+                if (name.isEmpty() || name.startsWith("mods.zip") || name.equals("order.txt")) name = "mod";
+                File into = new File(mods, name);
+                if (into.exists()) throw new IOException(t("já existe um mod com esse nome", "a mod with this name already exists"));
+                File part = new File(root, "mod.part");
+                delete(part);
+                part.mkdirs();
+                if (what == FOLDER) {
+                    tree(uri, android.provider.DocumentsContract.getTreeDocumentId(uri), part);
+                } else {
+                    try (java.util.zip.ZipInputStream zip = new java.util.zip.ZipInputStream(getContentResolver().openInputStream(uri))) {
+                        byte[] buf = new byte[1 << 16];
+                        for (ZipEntry e; (e = zip.getNextEntry()) != null; ) {
+                            File out = new File(part, e.getName().replace('\\', '/'));
+                            if (!out.getCanonicalPath().startsWith(part.getCanonicalPath() + "/"))
+                                throw new IOException(t("zip inválido", "invalid zip"));
+                            if (e.isDirectory()) continue;
+                            out.getParentFile().mkdirs();
+                            try (OutputStream o = new FileOutputStream(out)) {
+                                for (int n; (n = zip.read(buf)) > 0; ) o.write(buf, 0, n);
+                            }
+                        }
+                    }
+                }
+                // se a pasta escolhida ja e a "data", ela continua com esse nome dentro do mod
+                if (name.equalsIgnoreCase("data")) {
+                    into.mkdirs();
+                    if (!part.renameTo(new File(into, "data"))) throw new IOException("rename");
+                } else if (!part.renameTo(into)) {
+                    throw new IOException("rename");
+                }
+                return t("Importado: ", "Imported: ") + name + t(". Toque em Aplicar.", ". Tap Apply.");
+            });
+        }
+
+        private void tree(Uri uri, String id, File into) throws IOException {
+            Uri children = android.provider.DocumentsContract.buildChildDocumentsUriUsingTree(uri, id);
+            String[] columns = {android.provider.DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+                    android.provider.DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+                    android.provider.DocumentsContract.Document.COLUMN_MIME_TYPE};
+            byte[] buf = new byte[1 << 16];
+            try (Cursor c = getContentResolver().query(children, columns, null, null, null)) {
+                while (c != null && c.moveToNext()) {
+                    String name = c.getString(1);
+                    if (name.contains("/") || name.equals("..") || name.equals(".")) continue;
+                    File out = new File(into, name);
+                    if (android.provider.DocumentsContract.Document.MIME_TYPE_DIR.equals(c.getString(2))) {
+                        out.mkdirs();
+                        tree(uri, c.getString(0), out);
+                    } else {
+                        try (InputStream in = getContentResolver().openInputStream(
+                                     android.provider.DocumentsContract.buildDocumentUriUsingTree(uri, c.getString(0)));
+                             OutputStream o = new FileOutputStream(out)) {
+                            for (int n; (n = in.read(buf)) > 0; ) o.write(buf, 0, n);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    File original() {''')
+
+edit(_MAN, '        <activity android:name=".LauncherActivity$Game"',
+     '        <activity android:name=".LauncherActivity$Mods" android:exported="false"\n'
+     '            android:configChanges="orientation|screenSize|screenLayout|keyboard|keyboardHidden|navigation|uiMode"\n'
+     '            android:theme="@android:style/Theme.DeviceDefault"/>\n'
+     '        <activity android:name=".LauncherActivity$Game"')
+print("patch.py: mod loader e multiplayer ok")
