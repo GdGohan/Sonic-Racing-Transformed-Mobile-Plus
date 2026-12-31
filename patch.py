@@ -3655,3 +3655,75 @@ static size_t read64(void* dst, size_t size, size_t count, std::FILE* f) {
     _s = _s.replace("namespace guest {\n", "#include <sys/types.h>\n#include <unistd.h>\n" + _helpers + "\nnamespace guest {\n", 1)
     (root / _OV).write_text(_s, encoding="utf-8")
     print("patch.py: 32 bits (experimental) ok")
+
+# ---- Android TV: banner e entrada na tela inicial (os recursos sao gerados no build.yml) ----
+edit(_MAN, 'android:isGame="true"', 'android:isGame="true" android:banner="@drawable/banner"')
+edit(_MAN, '                <category android:name="android.intent.category.LAUNCHER"/>\n',
+     '                <category android:name="android.intent.category.LAUNCHER"/>\n'
+     '                <category android:name="android.intent.category.LEANBACK_LAUNCHER"/>\n')
+edit(_MAN, '    <uses-permission android:name="android.permission.INTERNET"/>\n',
+     '    <uses-permission android:name="android.permission.INTERNET"/>\n'
+     '    <uses-feature android:name="android.software.leanback" android:required="false"/>\n'
+     '    <uses-feature android:name="android.hardware.touchscreen" android:required="false"/>\n')
+print("patch.py: Android TV ok")
+
+# ---- controle e controle remoto de TV: cursor nos menus (o mesmo do iOS) ----
+edit(_M, '#include "gl_bridge.h"\n', '#include "gl_bridge.h"\n#include "pad_cursor.h"\n')
+edit(_M, 'int32_t on_input(android_app*, AInputEvent* e) {\n', r'''// so a thread do looper mexe nisto
+float g_axes[48];
+bool g_pad = false, g_remote = false, g_pad_a = false, g_ok = false;
+bool g_up = false, g_down = false, g_left = false, g_right = false;
+
+void pad_poll() {
+    if (!g_booted) return;
+    float a[48];
+    std::memcpy(a, g_axes, sizeof a);
+    bool button = g_pad_a || g_ok;
+    bool gas = false, brake = false;
+    if (g_remote) {
+        const bool driving = guest::gl_play_state() == 0;
+        a[0] = (float)((int)g_right - (int)g_left);
+        a[1] = driving ? 0.0f : (float)((int)g_down - (int)g_up);
+        brake = driving && g_down;
+        gas = driving && !g_down;  // controle remoto: acelera sozinho
+    }
+    const double now = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    guest::pad_cursor_update(now, g_pad, &a[0], &a[1], &button);
+    static bool sent_a = false, sent_gas = false, sent_brake = false;
+    static float sent[48];
+    if (gas) a[18] = 1.0f;    // gatilho direito
+    if (brake) a[17] = 1.0f;  // gatilho esquerdo
+    if (std::memcmp(a, sent, sizeof a) != 0) { A::push_joystick(a); std::memcpy(sent, a, sizeof a); }
+    if (button != sent_a) A::push_key(button ? 0 : 1, AKEYCODE_BUTTON_A), sent_a = button;
+    if (gas != sent_gas) A::push_key(gas ? 0 : 1, AKEYCODE_BUTTON_R2), sent_gas = gas;
+    if (brake != sent_brake) A::push_key(brake ? 0 : 1, AKEYCODE_BUTTON_L2), sent_brake = brake;
+}
+
+// true: a tecla fica para o pad_poll
+bool pad_key(AInputEvent* e, int k) {
+    const bool down = AKeyEvent_getAction(e) == AKEY_EVENT_ACTION_DOWN;
+    const bool gamepad = (AInputEvent_getSource(e) & AINPUT_SOURCE_GAMEPAD) == AINPUT_SOURCE_GAMEPAD;
+    if (k == AKEYCODE_BUTTON_A) { g_pad = true, g_pad_a = down; return true; }
+    if (gamepad) { g_pad = true, g_remote = false; return false; }
+    bool* dir = k == AKEYCODE_DPAD_UP ? &g_up : k == AKEYCODE_DPAD_DOWN ? &g_down
+              : k == AKEYCODE_DPAD_LEFT ? &g_left : k == AKEYCODE_DPAD_RIGHT ? &g_right
+              : (k == AKEYCODE_DPAD_CENTER || k == AKEYCODE_ENTER) ? &g_ok : nullptr;
+    if (dir) {
+        *dir = down, g_pad = g_remote = true;
+        guest::gl_set_gamepad_connected(true);
+        return true;
+    }
+    if (k == AKEYCODE_MEDIA_PLAY_PAUSE) { A::push_key(AKeyEvent_getAction(e), AKEYCODE_BUTTON_START); return true; }
+    return false;
+}
+
+int32_t on_input(android_app*, AInputEvent* e) {
+''')
+edit(_M, '        A::push_key(AKeyEvent_getAction(e), k);\n        return 1;\n',
+     '        if (!pad_key(e, k)) A::push_key(AKeyEvent_getAction(e), k);\n        return 1;\n')
+edit(_M, '        guest::gl_set_gamepad_connected(true);\n        A::push_joystick(ax);\n',
+     '        guest::gl_set_gamepad_connected(true);\n        std::memcpy(g_axes, ax, sizeof g_axes);\n        g_pad = true, g_remote = false;\n')
+edit(_M, '    guest::gl_set_gamepad_connected(false);  // tocou na tela: botoes de toque voltam\n',
+     '    guest::gl_set_gamepad_connected(false);  // tocou na tela: botoes de toque voltam\n    g_pad = g_remote = false;\n    guest::pad_cursor_finger();\n')
+edit(_M, '        pump(16);\n        poll_rotation();\n', '        pump(16);\n        pad_poll();\n        poll_rotation();\n')
+print("patch.py: controle remoto e cursor ok")
