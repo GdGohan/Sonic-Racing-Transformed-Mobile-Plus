@@ -6,7 +6,7 @@ on:
         description: Plataforma
         type: choice
         default: android-arm64
-        options: [android-arm64, android-x86_64, ios, windows, linux, todas]
+        options: [android-arm64, android-armv7, android-x86_64, ios, windows, linux, todas]
 
 jobs:
   plan:
@@ -18,7 +18,7 @@ jobs:
         env:
           P: ${{ inputs.platform }}
         run: |
-          ALL='[{"platform":"android-arm64","os":"ubuntu-latest","abi":"arm64-v8a"},{"platform":"android-x86_64","os":"ubuntu-latest","abi":"x86_64"},{"platform":"ios","os":"macos-latest"},{"platform":"windows","os":"windows-latest"},{"platform":"linux","os":"ubuntu-latest"}]'
+          ALL='[{"platform":"android-arm64","os":"ubuntu-latest","abi":"arm64-v8a"},{"platform":"android-armv7","os":"ubuntu-latest","abi":"armeabi-v7a"},{"platform":"android-x86_64","os":"ubuntu-latest","abi":"x86_64"},{"platform":"ios","os":"macos-latest"},{"platform":"windows","os":"windows-latest"},{"platform":"linux","os":"ubuntu-latest"}]'
           echo "matrix=$(echo "$ALL" | jq -c --arg p "$P" '{include: map(select($p=="todas" or .platform==$p))}')" >> "$GITHUB_OUTPUT"
 
   build:
