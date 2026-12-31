@@ -5,9 +5,6 @@ import pathlib, sys
 if len(sys.argv) < 2:
     sys.exit("Uso: python3 patch.py <pasta_do_repo> [android-arm64|android-x86_64|ios|windows|linux]")
 
-if len(sys.argv) < 2:
-    sys.exit("Uso: python3 patch.py <pasta_do_repo> [android-arm64|android-x86_64|ios|windows|linux]")
-
 root = pathlib.Path(sys.argv[1]).resolve()
 if not root.is_dir():
     sys.exit(f"patch.py: repositorio nao encontrado: {root}")
@@ -815,6 +812,39 @@ public class LauncherActivity extends Activity {
         play.setText(t("JOGAR", "PLAY"));
         play.setOnClickListener(v -> startActivity(new Intent(this, Game.class)));
         box.addView(play);
+
+        // Seletor de idioma usando os codigos internos reconhecidos pelo jogo.
+        final String[] languageLabels = {"System Default", "Chinese (Ch)", "Russian (Ru)",
+                "Portuguese (Pt)", "Spanish (Sp)", "English (En)", "Japanese (Jp)",
+                "French (Fr)", "German (Ge)", "Italian (It)", "Korean (Ko)"};
+        final String[] languageCodes = {"auto", "CH", "RU", "PT", "SP", "EN", "JP", "FR", "GE", "IT", "KO"};
+        TextView languageTitle = new TextView(this);
+        languageTitle.setText(t("Idioma do jogo", "Game language"));
+        box.addView(languageTitle);
+        android.widget.Spinner languageSpinner = new android.widget.Spinner(this);
+        languageSpinner.setAdapter(new android.widget.ArrayAdapter<String>(this,
+                android.R.layout.simple_spinner_dropdown_item, languageLabels));
+        final File languageFile = new File(getExternalFilesDir(null), "userdata/language.txt");
+        String selectedLanguage = "auto";
+        try (java.io.BufferedReader reader = new java.io.BufferedReader(new java.io.FileReader(languageFile))) {
+            String value = reader.readLine(); if (value != null) selectedLanguage = value.trim();
+        } catch (IOException ignored) { }
+        int selectedIndex = 0;
+        for (int i = 0; i < languageCodes.length; i++) if (languageCodes[i].equals(selectedLanguage)) selectedIndex = i;
+        languageSpinner.setSelection(selectedIndex);
+        languageSpinner.setOnItemSelectedListener(new android.widget.AdapterView.OnItemSelectedListener() {
+            boolean first = true;
+            @Override public void onNothingSelected(android.widget.AdapterView<?> parent) { }
+            @Override public void onItemSelected(android.widget.AdapterView<?> parent, android.view.View view, int position, long id) {
+                if (first) { first = false; return; }
+                try {
+                    File dir = languageFile.getParentFile(); if (!dir.isDirectory() && !dir.mkdirs()) throw new IOException("mkdir");
+                    try (java.io.FileWriter writer = new java.io.FileWriter(languageFile, false)) { writer.write(languageCodes[position] + "\n"); }
+                    status.setText(t("Idioma salvo. Reinicie o jogo para aplicar.", "Language saved. Restart the game to apply."));
+                } catch (IOException e) { status.setText(e.getMessage()); }
+            }
+        });
+        box.addView(languageSpinner);
         toggle(box, t("Sem efeitos gráficos (mais rápido)", "No graphics effects (faster)"), "compat");
         toggle(box, t("Teste: sem SASRT+", "Test: without SASRT+"), "noaddon");
         toggle(box, t("Modo leve (aparelhos fracos)", "Light mode (slow devices)"), "lite");
@@ -2842,6 +2872,97 @@ if PLATFORM == "android-x86_64":
     edit("CMakeLists.txt", "  add_subdirectory(${CMAKE_SOURCE_DIR}/libadrenotools adrenotools)\n", "")
     edit("CMakeLists.txt", "PRIVATE runtime adrenotools android", "PRIVATE runtime android")
 
+
+# ---- idioma/regiao: propagar o locale efetivo do Android ao NDK emulado ----
+_M = "platform/android/android_main.cpp"
+_m_path = root / _M
+_m_text = _m_path.read_text(encoding="utf-8")
+_locale_anchor = '    setvbuf(stderr, nullptr, _IOLBF, 0);\n'
+_locale_code = r'''    setvbuf(stderr, nullptr, _IOLBF, 0);
+
+    // O runtime emula AConfiguration; transmitir o locale real do Android antes do boot.
+    if (state->activity && state->activity->env) {
+        JNIEnv* env = state->activity->env;
+        jclass locale_cls = env->FindClass("java/util/Locale");
+        if (locale_cls) {
+            jmethodID get_default = env->GetStaticMethodID(locale_cls, "getDefault", "()Ljava/util/Locale;");
+            jmethodID get_language = env->GetMethodID(locale_cls, "getLanguage", "()Ljava/lang/String;");
+            jmethodID get_country = env->GetMethodID(locale_cls, "getCountry", "()Ljava/lang/String;");
+            jobject locale = get_default ? env->CallStaticObjectMethod(locale_cls, get_default) : nullptr;
+            auto read_locale_part = [&](jmethodID method) -> std::string {
+                if (!locale || !method || env->ExceptionCheck()) { if (env->ExceptionCheck()) env->ExceptionClear(); return {}; }
+                jstring value = (jstring)env->CallObjectMethod(locale, method);
+                if (env->ExceptionCheck()) { env->ExceptionClear(); return {}; }
+                if (!value) return {};
+                const char* chars = env->GetStringUTFChars(value, nullptr);
+                std::string result = chars ? chars : "";
+                if (chars) env->ReleaseStringUTFChars(value, chars);
+                env->DeleteLocalRef(value);
+                return result;
+            };
+            std::string language = read_locale_part(get_language);
+            std::string country = read_locale_part(get_country);
+
+            // O Launcher pode escolher um dos identificadores internos do SASRT.
+            // "auto" conserva o locale do Android; uma escolha manual prevalece.
+            std::string game_language;
+            if (FILE* lf = fopen((base + "/userdata/language.txt").c_str(), "r")) {
+                char selected[16] = {0};
+                if (fscanf(lf, "%15s", selected) == 1) game_language = selected;
+                fclose(lf);
+            }
+            struct LanguageMap { const char* code; const char* locale; const char* region; };
+            static const LanguageMap language_map[] = {
+                {"CH", "zh", "CN"}, {"RU", "ru", "RU"}, {"PT", "pt", "BR"},
+                {"SP", "es", "ES"}, {"EN", "en", "US"}, {"JP", "ja", "JP"},
+                {"FR", "fr", "FR"}, {"GE", "de", "DE"}, {"IT", "it", "IT"},
+                {"KO", "ko", "KR"}
+            };
+            if (!game_language.empty() && game_language != "auto") {
+                bool found = false;
+                for (const auto& item : language_map) if (game_language == item.code) {
+                    language = item.locale; country = item.region; found = true; break;
+                }
+                if (!found) fprintf(stderr, "[locale] codigo manual desconhecido: %s; usando idioma do Android\n", game_language.c_str());
+            }
+            if (!language.empty()) setenv("SAART_LANGUAGE", language.c_str(), 1);
+            if (!country.empty()) setenv("SAART_COUNTRY", country.c_str(), 1);
+            if (!game_language.empty()) setenv("SAART_GAME_LANGUAGE", game_language.c_str(), 1);
+            if (locale) env->DeleteLocalRef(locale);
+            env->DeleteLocalRef(locale_cls);
+            fprintf(stderr, "[locale] Android: %s_%s\n", language.empty() ? "en" : language.c_str(),
+                    country.empty() ? "US" : country.c_str());
+        } else if (env->ExceptionCheck()) env->ExceptionClear();
+    }
+'''
+if '[locale] Android:' not in _m_text:
+    if _locale_anchor not in _m_text:
+        sys.exit("patch.py: ponto para inicializar locale Android nao encontrado")
+    _m_text = _m_text.replace(_locale_anchor, _locale_code, 1)
+_m_path.write_text(_m_text, encoding="utf-8")
+
+_NDK = "runtime/android/ndk.cpp"
+_ndk_path = root / _NDK
+_ndk_text = _ndk_path.read_text(encoding="utf-8")
+_ndk_text = _ndk_text.replace("#include <cstring>\n", "#include <cstring>\n#include <cstdlib>\n", 1) if "#include <cstdlib>" not in _ndk_text else _ndk_text
+_ndk_old = "    F(AConfiguration_getLanguage) { st8(c->r[1], 'e'); st8(c->r[1] + 1, 'n'); } END,\n    F(AConfiguration_getCountry) { st8(c->r[1], 'U'); st8(c->r[1] + 1, 'S'); } END,"
+_ndk_new = r'''    F(AConfiguration_getLanguage) {
+        const char* language = std::getenv("SAART_LANGUAGE");
+        if (!language || !language[0]) language = "en";
+        st8(c->r[1], (uint8_t)language[0]);
+        st8(c->r[1] + 1, (uint8_t)(language[1] ? language[1] : 0));
+    } END,
+    F(AConfiguration_getCountry) {
+        const char* country = std::getenv("SAART_COUNTRY");
+        if (!country || !country[0]) country = "US";
+        st8(c->r[1], (uint8_t)country[0]);
+        st8(c->r[1] + 1, (uint8_t)(country[1] ? country[1] : 0));
+    } END,'''
+if _ndk_old in _ndk_text:
+    _ndk_text = _ndk_text.replace(_ndk_old, _ndk_new, 1)
+elif 'std::getenv("SAART_LANGUAGE")' not in _ndk_text:
+    sys.exit("patch.py: implementacao fixa de AConfiguration nao encontrada")
+_ndk_path.write_text(_ndk_text, encoding="utf-8")
 
 # ---- correcoes finais: multiplayer real e apresentacao de frames ----
 _QR = "runtime/quick_race.cpp"
