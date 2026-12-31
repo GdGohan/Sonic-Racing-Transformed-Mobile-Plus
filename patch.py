@@ -2573,3 +2573,237 @@ edit(_J, '        box.addView(noFace);\n', r'''        box.addView(noFace);
         box.addView(nick);
         box.setFocusableInTouchMode(true);
 ''')
+
+# ---- contencao do crash "call at 0x004e0f94 returned to 0x0f4e0f98" ----
+# A funcao 0x005626d0 voltou com o byte alto do endereco de retorno sujo. NAO corrige quem escreve na pilha:
+# restaura o retorno (e r4-r11) so nesse padrao e registra no log.
+edit("tools/lift_overrides.txt", "# guest address   name                                    why\n",
+     "# guest address   name                                    why\n"
+     "0x005626d0        fn_005626d0                              contencao: retorno corrompido (overrides.cpp)\n")
+_p = root / "runtime/overrides.cpp"
+if "guard_005626d0" not in _p.read_text():
+    _p.write_text(_p.read_text() + r'''
+extern "C" {
+void fn_005626d0_orig(CPUState* c);
+extern void (*override_fn_005626d0)(CPUState* c);
+}
+namespace {
+void guard_005626d0(CPUState* c) {
+    const uint32_t lr = c->r[14], sp = c->r[13];
+    uint32_t saved[8];
+    std::memcpy(saved, &c->r[4], sizeof saved);
+    fn_005626d0_orig(c);
+    if (c->r[15] != lr && c->r[13] == sp && (c->r[15] & 0x00FFFFFFu) == (lr & 0x00FFFFFFu)) {
+        std::fprintf(stderr, "[guard] 005626d0: retorno %08x corrigido para %08x\n", c->r[15], lr);
+        std::memcpy(&c->r[4], saved, sizeof saved);
+        c->r[15] = lr;
+    }
+}
+const bool guard_005626d0_on = (override_fn_005626d0 = guard_005626d0, true);
+}  // namespace
+''')
+
+# ---- Bluetooth so com pareamento: o Java leva os datagramas por RFCOMM; o jogo ve os IPs 10.77.0.1/.2 ----
+# Quadro C++ <-> Java em 127.0.0.1:47800: ida [porta origem][porta destino][dados], volta [porta origem][dados]
+edit(_IO, "int host_fd(int guest) {", r'''constexpr uint16_t kBtPort = 47800;
+int bt() { const char* v = std::getenv("SAART_BT"); return v ? std::atoi(v) : 0; }  // 1 = cria, 2 = entra
+uint32_t bt_ip(int n) { return htonl(0x0A4D0000u + (uint32_t)n); }
+int host_fd(int guest) {''')
+edit(_IO, "ssize_t send(int s, const void* data, size_t n, int flags, const sockaddr_in& to) {\n",
+     r'''ssize_t send(int s, const void* data, size_t n, int flags, const sockaddr_in& to) {
+    const uint32_t d = to.sin_addr.s_addr;
+    if (bt() && (d == INADDR_BROADCAST || d == bt_ip(3 - bt()) || d == bt_ip(255))) {
+        sockaddr_in me{};
+        socklen_t ml = sizeof me;
+        ::getsockname(s, (sockaddr*)&me, &ml);
+        if (!me.sin_port) {
+            sockaddr_in any{};
+            any.sin_family = AF_INET;
+            ::bind(s, (const sockaddr*)&any, sizeof any);
+            ml = sizeof me;
+            ::getsockname(s, (sockaddr*)&me, &ml);
+        }
+        std::vector<uint8_t> f(n + 4);
+        std::memcpy(&f[0], &me.sin_port, 2);
+        std::memcpy(&f[2], &to.sin_port, 2);
+        std::memcpy(f.data() + 4, data, n);
+        sockaddr_in br{};
+        br.sin_family = AF_INET;
+        br.sin_port = htons(kBtPort);
+        br.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        return ::sendto(s, f.data(), f.size(), flags, (const sockaddr*)&br, sizeof br) < 0 ? -1 : (ssize_t)n;
+    }
+''')
+edit(_IO, "}  // namespace lan\n", r'''ssize_t recv(int s, void* out, size_t n, int flags, sockaddr_in* from, socklen_t* fl) {
+    if (!bt()) return ::recvfrom(s, out, n, flags, (sockaddr*)from, fl);
+    std::vector<uint8_t> f(n + 2);
+    const ssize_t r = ::recvfrom(s, f.data(), f.size(), flags, (sockaddr*)from, fl);
+    if (r < 0) return r;
+    if (r >= 2 && from->sin_port == htons(kBtPort) && from->sin_addr.s_addr == htonl(INADDR_LOOPBACK)) {
+        std::memcpy(&from->sin_port, f.data(), 2);
+        from->sin_addr.s_addr = bt_ip(3 - bt());
+        std::memcpy(out, f.data() + 2, r - 2);
+        return r - 2;
+    }
+    const size_t k = (size_t)r < n ? (size_t)r : n;
+    std::memcpy(out, f.data(), k);
+    return (ssize_t)k;
+}
+}  // namespace lan
+''')
+edit(_IO, "    if (!lan::on()) return 0;\n", "    if (!lan::on()) return 0;\n    if (lan::bt()) return lan::bt_ip(lan::bt());\n")
+edit(_IO, "::recvfrom(s, g_guest_mem + c->r[1], c->r[2], (int)c->r[3], (sockaddr*)&a, &al);",
+     "lan::recv(s, g_guest_mem + c->r[1], c->r[2], (int)c->r[3], &a, &al);")
+edit(_IO, "::setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);\n",
+     "::setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);\n"
+     "            if (lan::bt()) a.sin_addr.s_addr = INADDR_ANY;  // o IP virtual nao existe no aparelho\n")
+
+edit(_M, '    A::set_text_rasterizer(rasterize);\n', r'''    A::set_text_rasterizer(rasterize);
+    if (FILE* f = fopen((base + "/btmode").c_str(), "r")) {
+        char mode[8] = {0};
+        if (fscanf(f, "%7s", mode) == 1) {
+            setenv("SAART_LAN", "1", 1);
+            setenv("SAART_BT", strcmp(mode, "host") == 0 ? "1" : "2", 1);
+        }
+        fclose(f);
+    }
+''')
+
+edit(_MAN, '    <uses-permission android:name="android.permission.INTERNET"/>\n',
+     '    <uses-permission android:name="android.permission.INTERNET"/>\n'
+     '    <uses-permission android:name="android.permission.BLUETOOTH" android:maxSdkVersion="30"/>\n'
+     '    <uses-permission android:name="android.permission.BLUETOOTH_CONNECT"/>\n')
+
+# a ponte roda no processo do jogo (":game")
+edit(_J, '            aspect();\n        }\n', r'''            aspect();
+            BtBridge.start(this);
+        }
+''')
+edit(_J, '    public static class Game extends android.app.NativeActivity {\n', r'''    static final class BtBridge {
+        static final java.util.UUID ID = java.util.UUID.fromString("7b0e6c1a-5d2f-4c8e-9a41-53414152542d");
+        private static boolean started;
+
+        static synchronized void start(final Activity a) {
+            if (started) return;
+            final String[] cfg;
+            try (java.io.BufferedReader r = new java.io.BufferedReader(new java.io.FileReader(
+                    new File(a.getExternalFilesDir(null), "btmode")))) {
+                cfg = r.readLine().trim().split(" ");
+            } catch (Exception e) { return; }  // Bluetooth desligado
+            started = true;
+            new Thread(() -> run(a, cfg)).start();
+        }
+
+        static void toast(final Activity a, final String s) {
+            a.runOnUiThread(() -> android.widget.Toast.makeText(a, s, android.widget.Toast.LENGTH_LONG).show());
+        }
+
+        static void run(Activity a, String[] cfg) {
+            final java.util.concurrent.ArrayBlockingQueue<byte[]> out = new java.util.concurrent.ArrayBlockingQueue<>(64);
+            try {
+                final java.net.InetAddress lo = java.net.InetAddress.getByName("127.0.0.1");
+                final java.net.DatagramSocket udp = new java.net.DatagramSocket(47800, lo);
+                new Thread(() -> {  // jogo -> fila; cheia ou sem conexao, descarta como o UDP
+                    byte[] buf = new byte[65535];
+                    try {
+                        while (true) {
+                            java.net.DatagramPacket p = new java.net.DatagramPacket(buf, buf.length);
+                            udp.receive(p);
+                            out.offer(java.util.Arrays.copyOf(buf, p.getLength()));
+                        }
+                    } catch (IOException e) { android.util.Log.w("saart-bt", e); }
+                }).start();
+                android.bluetooth.BluetoothAdapter bt = android.bluetooth.BluetoothAdapter.getDefaultAdapter();
+                android.bluetooth.BluetoothServerSocket server = null;
+                while (true) {
+                    android.bluetooth.BluetoothSocket s = null;
+                    Thread writer = null;
+                    try {
+                        if (cfg[0].equals("host")) {
+                            if (server == null) server = bt.listenUsingRfcommWithServiceRecord("SAART", ID);
+                            toast(a, "Bluetooth: esperando o amigo...");
+                            s = server.accept();
+                        } else {
+                            s = bt.getRemoteDevice(cfg[1]).createRfcommSocketToServiceRecord(ID);
+                            s.connect();
+                        }
+                        toast(a, "Bluetooth: conectado");
+                        final java.io.DataOutputStream o = new java.io.DataOutputStream(
+                                new java.io.BufferedOutputStream(s.getOutputStream()));
+                        out.clear();
+                        writer = new Thread(() -> {
+                            try {
+                                while (true) {
+                                    byte[] f = out.take();
+                                    o.writeShort(f.length);
+                                    o.write(f);
+                                    o.flush();
+                                }
+                            } catch (Exception e) { /* conexao encerrada */ }
+                        });
+                        writer.start();
+                        java.io.DataInputStream in = new java.io.DataInputStream(s.getInputStream());
+                        while (true) {
+                            byte[] f = new byte[in.readUnsignedShort()];
+                            in.readFully(f);
+                            if (f.length < 4) continue;
+                            int port = (f[2] & 255) << 8 | (f[3] & 255);
+                            f[2] = f[0];
+                            f[3] = f[1];
+                            udp.send(new java.net.DatagramPacket(f, 2, f.length - 2, lo, port));
+                        }
+                    } catch (IOException e) {
+                        android.util.Log.w("saart-bt", e);
+                    } finally {
+                        if (writer != null) writer.interrupt();
+                        if (s != null) try { s.close(); } catch (IOException e) { /* ja fechado */ }
+                    }
+                    Thread.sleep(2000);  // tenta de novo
+                }
+            } catch (Exception e) {
+                android.util.Log.e("saart-bt", "ponte parou", e);
+                toast(a, "Bluetooth falhou: " + e.getMessage());
+            }
+        }
+    }
+
+    public static class Game extends android.app.NativeActivity {
+''')
+
+edit(_J, '        box.addView(peer);\n', r'''        box.addView(peer);
+        final File btFile = new File(getExternalFilesDir(null), "btmode");
+        final Button btButton = new Button(this);
+        btButton.setText(t("Bluetooth: ", "Bluetooth: ") + (btFile.exists() ? t("ligado", "on") : t("desligado", "off")));
+        btButton.setOnClickListener(v -> btMenu(btFile, btButton));
+        box.addView(btButton);
+''')
+edit(_J, '    File original() {', r'''    void btMenu(final File file, final Button button) {
+        if (Build.VERSION.SDK_INT >= 31 && checkSelfPermission("android.permission.BLUETOOTH_CONNECT")
+                != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(new String[] {"android.permission.BLUETOOTH_CONNECT"}, 77);
+            return;  // toque de novo depois de permitir
+        }
+        android.bluetooth.BluetoothAdapter bt = android.bluetooth.BluetoothAdapter.getDefaultAdapter();
+        if (bt == null || !bt.isEnabled()) {
+            android.widget.Toast.makeText(this, t("Ligue o Bluetooth", "Turn Bluetooth on"), android.widget.Toast.LENGTH_LONG).show();
+            return;
+        }
+        final java.util.ArrayList<String> names = new java.util.ArrayList<>(), values = new java.util.ArrayList<>();
+        names.add(t("Desligado", "Off"));
+        values.add(null);
+        names.add(t("Criar sala", "Host"));
+        values.add("host");
+        for (android.bluetooth.BluetoothDevice d : bt.getBondedDevices()) {
+            names.add(t("Entrar: ", "Join: ") + d.getName());
+            values.add("join " + d.getAddress());
+        }
+        new android.app.AlertDialog.Builder(this).setItems(names.toArray(new String[0]), (dialog, i) -> {
+            if (values.get(i) == null) file.delete();
+            else try (java.io.FileWriter w = new java.io.FileWriter(file)) {
+                w.write(values.get(i));
+            } catch (IOException e) { return; }
+            button.setText("Bluetooth: " + names.get(i));
+        }).show();
+    }
+
+    File original() {''')
