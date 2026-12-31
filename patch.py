@@ -1927,7 +1927,7 @@ if "#include <chrono>" not in _t:
 # ---- as opcoes globais antigas viraram os niveis da pagina Graficos; deteccao de GPU ----
 edit(_J, '        toggle(box, t("Sem efeitos gráficos (mais rápido)", "No graphics effects (faster)"), "compat");\n',
      r'''        migrateOldModes();
-        toggle(box, t("Modo leve: sem lâmpadas no chão (teste)", "Light mode: no floor lamps (test)"), "nolamps");
+        toggle(box, t("Iluminação leve: sem lâmpadas no chão (teste)", "Light lighting: no floor lamps (test)"), "nolamps");
         toggle(box, t("Gravar FPS em arquivo", "Record FPS to file"), "fpslog");
         Button fps = new Button(this);
         fps.setText(t("Copiar registro de FPS", "Copy FPS record"));
@@ -2019,3 +2019,273 @@ edit(_J, '    void graphics() {', r'''    /** GL_RENDERER do driver do aparelho,
     }
 
     void graphics() {''')
+
+# ---- foto de perfil: escolher no launcher, com recorte quadrado (grava avatar.png 256x256) ----
+edit(_J, '        box.addView(status);\n', r'''        box.addView(status);
+        final android.widget.ImageView face = new android.widget.ImageView(this);
+        photo = face;
+        int side = (int) (96 * getResources().getDisplayMetrics().density);
+        box.addView(face, new LinearLayout.LayoutParams(side, side));
+        showPhoto();
+        Button pickFace = new Button(this);
+        pickFace.setText(t("Foto de perfil", "Profile photo"));
+        pickFace.setOnClickListener(v -> {
+            Intent in = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+            in.addCategory(Intent.CATEGORY_OPENABLE);
+            in.setType("image/*");
+            startActivityForResult(in, PHOTO);
+        });
+        box.addView(pickFace);
+        Button noFace = new Button(this);
+        noFace.setText(t("Remover foto", "Remove photo"));
+        noFace.setOnClickListener(v -> { avatar().delete(); showPhoto(); });
+        box.addView(noFace);
+''')
+edit(_J, '    @Override protected void onActivityResult(int code, int result, Intent data) {\n',
+     r'''    @Override protected void onActivityResult(int code, int result, Intent data) {
+        if (code == PHOTO) {
+            if (result == RESULT_OK && data != null && data.getData() != null) loadPhoto(data.getData());
+            return;
+        }
+''')
+edit(_J, '    static int rotation(Activity a) {', r'''    static final int PHOTO = 8, PHOTO_SIZE = 256;
+    android.widget.ImageView photo;
+
+    File avatar() { return new File(getExternalFilesDir(null), "avatar.png"); }
+
+    void showPhoto() {
+        photo.setImageBitmap(android.graphics.BitmapFactory.decodeFile(avatar().getPath()));
+        photo.setVisibility(avatar().isFile() ? android.view.View.VISIBLE : android.view.View.GONE);
+    }
+
+    static Bitmap turn(Bitmap b, int degrees) {
+        if (degrees == 0) return b;
+        android.graphics.Matrix m = new android.graphics.Matrix();
+        m.postRotate(degrees);
+        return Bitmap.createBitmap(b, 0, 0, b.getWidth(), b.getHeight(), m, true);
+    }
+
+    /** Le a imagem reduzida (ate 1024 px) e ja na orientacao da camera. */
+    Bitmap readImage(Uri uri) throws IOException {
+        android.graphics.BitmapFactory.Options o = new android.graphics.BitmapFactory.Options();
+        o.inJustDecodeBounds = true;
+        try (InputStream in = getContentResolver().openInputStream(uri)) {
+            android.graphics.BitmapFactory.decodeStream(in, null, o);
+        }
+        o.inSampleSize = 1;
+        while (Math.max(o.outWidth, o.outHeight) / o.inSampleSize > 1024) o.inSampleSize *= 2;
+        o.inJustDecodeBounds = false;
+        Bitmap b;
+        try (InputStream in = getContentResolver().openInputStream(uri)) {
+            b = android.graphics.BitmapFactory.decodeStream(in, null, o);
+        }
+        if (b == null) throw new IOException(t("imagem não reconhecida", "unknown image format"));
+        if (Build.VERSION.SDK_INT >= 24) try (InputStream in = getContentResolver().openInputStream(uri)) {
+            int e = new android.media.ExifInterface(in).getAttributeInt(android.media.ExifInterface.TAG_ORIENTATION, 1);
+            b = turn(b, e == 3 ? 180 : e == 6 ? 90 : e == 8 ? 270 : 0);
+        } catch (IOException e) { /* sem EXIF */ }
+        return b;
+    }
+
+    void loadPhoto(Uri uri) {
+        new Thread(() -> {
+            try {
+                final Bitmap b = readImage(uri);
+                runOnUiThread(() -> {
+                    if (isFinishing()) return;
+                    if (b.getWidth() == b.getHeight()) savePhoto(Bitmap.createScaledBitmap(b, PHOTO_SIZE, PHOTO_SIZE, true));
+                    else cropPhoto(b);
+                });
+            } catch (Exception | OutOfMemoryError e) {
+                runOnUiThread(() -> refresh(t("Erro: ", "Error: ") + e.getMessage()));
+            }
+        }).start();
+    }
+
+    void savePhoto(Bitmap b) {
+        try (OutputStream o = new FileOutputStream(avatar())) {
+            b.compress(Bitmap.CompressFormat.PNG, 100, o);
+        } catch (IOException e) {
+            refresh(t("Erro: ", "Error: ") + e.getMessage());
+        }
+        showPhoto();
+    }
+
+    /** Arraste para mover e use dois dedos para aproximar; o quadrado e o que fica. */
+    static final class Crop extends android.view.View {
+        Bitmap image;
+        float scale, x, y, side, left, top, lastX, lastY, lastSpan;
+        final Paint paint = new Paint(Paint.FILTER_BITMAP_FLAG | Paint.ANTI_ALIAS_FLAG);
+
+        Crop(Context c, Bitmap b) { super(c); image = b; }
+
+        float minScale() { return side / Math.min(image.getWidth(), image.getHeight()); }
+
+        void reset() {
+            side = Math.min(getWidth(), getHeight()) * 0.9f;
+            left = (getWidth() - side) / 2;
+            top = (getHeight() - side) / 2;
+            scale = minScale();
+            x = (getWidth() - image.getWidth() * scale) / 2;
+            y = (getHeight() - image.getHeight() * scale) / 2;
+            invalidate();
+        }
+
+        /** A imagem sempre cobre o quadrado inteiro. */
+        void clamp() {
+            x = Math.min(left, Math.max(left + side - image.getWidth() * scale, x));
+            y = Math.min(top, Math.max(top + side - image.getHeight() * scale, y));
+        }
+
+        @Override protected void onSizeChanged(int w, int h, int oldW, int oldH) { reset(); }
+
+        void draw(Canvas c, float dx, float dy, float k) {
+            android.graphics.Matrix m = new android.graphics.Matrix();
+            m.setScale(scale * k, scale * k);
+            m.postTranslate(dx, dy);
+            c.drawBitmap(image, m, paint);
+        }
+
+        @Override protected void onDraw(Canvas c) {
+            draw(c, x, y, 1);
+            Paint shade = new Paint();
+            shade.setColor(0xB0000000);
+            c.drawRect(0, 0, getWidth(), top, shade);
+            c.drawRect(0, top + side, getWidth(), getHeight(), shade);
+            c.drawRect(0, top, left, top + side, shade);
+            c.drawRect(left + side, top, getWidth(), top + side, shade);
+            shade.setColor(0xFFFFFFFF);
+            shade.setStyle(Paint.Style.STROKE);
+            shade.setStrokeWidth(4);
+            c.drawRect(left, top, left + side, top + side, shade);
+        }
+
+        @Override public boolean onTouchEvent(android.view.MotionEvent e) {
+            int act = e.getActionMasked(), n = e.getPointerCount();
+            float cx = 0, cy = 0, span = 0;
+            for (int i = 0; i < n; i++) { cx += e.getX(i) / n; cy += e.getY(i) / n; }
+            for (int i = 0; i < n; i++) span += (float) Math.hypot(e.getX(i) - cx, e.getY(i) - cy) / n;
+            if (act == android.view.MotionEvent.ACTION_MOVE) {
+                if (n > 1 && lastSpan > 10) {
+                    float next = Math.max(minScale(), Math.min(minScale() * 8, scale * span / lastSpan));
+                    x = cx - (cx - x) * next / scale;
+                    y = cy - (cy - y) * next / scale;
+                    scale = next;
+                }
+                x += cx - lastX;
+                y += cy - lastY;
+                clamp();
+                invalidate();
+            } else if (act == android.view.MotionEvent.ACTION_POINTER_UP) {
+                // o dedo que saiu nao conta no proximo movimento
+                cx = 0; cy = 0; span = 0;
+                for (int i = 0; i < n; i++) if (i != e.getActionIndex()) { cx += e.getX(i) / (n - 1); cy += e.getY(i) / (n - 1); }
+                for (int i = 0; i < n; i++) if (i != e.getActionIndex()) span += (float) Math.hypot(e.getX(i) - cx, e.getY(i) - cy) / (n - 1);
+            }
+            lastX = cx; lastY = cy; lastSpan = span;
+            return true;
+        }
+
+        Bitmap result() {
+            Bitmap out = Bitmap.createBitmap(PHOTO_SIZE, PHOTO_SIZE, Bitmap.Config.ARGB_8888);
+            float k = PHOTO_SIZE / side;
+            draw(new Canvas(out), (x - left) * k, (y - top) * k, k);
+            return out;
+        }
+    }
+
+    void cropPhoto(Bitmap b) {
+        final android.app.Dialog d = new android.app.Dialog(this, android.R.style.Theme_DeviceDefault_NoActionBar);
+        final Crop crop = new Crop(this, b);
+        LinearLayout all = new LinearLayout(this), row = new LinearLayout(this);
+        all.setOrientation(LinearLayout.VERTICAL);
+        all.addView(crop, new LinearLayout.LayoutParams(-1, 0, 1));
+        String[] names = {t("Cancelar", "Cancel"), t("Girar", "Rotate"), t("Salvar", "Save")};
+        for (int i = 0; i < names.length; i++) {
+            final int what = i;
+            Button button = new Button(this);
+            button.setText(names[i]);
+            button.setOnClickListener(v -> {
+                if (what == 1) { crop.image = turn(crop.image, 90); crop.reset(); return; }
+                if (what == 2) savePhoto(crop.result());
+                d.dismiss();
+            });
+            row.addView(button, new LinearLayout.LayoutParams(0, -2, 1));
+        }
+        all.addView(row);
+        d.setContentView(all);
+        d.show();
+    }
+
+    static int rotation(Activity a) {''')
+
+# o "Modo leve" virou o nivel Minimo em Graficos: tira a caixa antiga do menu
+_s = open(_J, encoding="utf-8").read()
+_old = '        toggle(box, t("Modo leve (aparelhos fracos)", "Light mode (slow devices)"), "lite");\n'
+assert _s.count(_old) == 1, "caixa do modo leve"
+open(_J, "w", encoding="utf-8").write(_s.replace(_old, ""))
+
+# ---- foto no cartao de licenca: o jogo ja pede a foto ao Java (SumoUser_Platform::CreateProfilePicture) ----
+# Responde GetProfilePictureInformation / GetProfilePicture com o avatar.rgba (256x256) gravado pelo launcher.
+_JNI = "runtime/android/jni.cpp"
+edit(_JNI, '    if (n == "getOwnerName") return new_string("Player");\n',
+     r'''    if (n == "getOwnerName") return new_string("Player");
+    if (n == "GetProfilePictureInformation" || n == "GetProfilePicture") {
+        static uint32_t bmp = 0;  // um so bitmap, relido do arquivo a cada pedido
+        const char* path = std::getenv("SAART_AVATAR");
+        std::vector<char> raw(256 * 256 * 4);
+        FILE* f = path ? std::fopen(path, "rb") : nullptr;
+        const bool ok = f && std::fread(raw.data(), 1, raw.size(), f) == raw.size();
+        if (f) std::fclose(f);
+        if (!ok) return 0;  // sem foto: o quadrado fica vazio, como antes
+        if (n == "GetProfilePictureInformation") {
+            uint32_t point = new_object("android/graphics/Point");
+            Obj* p = obj(c, point);
+            p->fields[field_id("android/graphics/Point", "x", "I")] = 256;
+            p->fields[field_id("android/graphics/Point", "y", "I")] = 256;
+            return point;
+        }
+        if (!bmp) {
+            const uint32_t pixels = guest_malloc((uint32_t)raw.size());
+            if (!pixels) return 0;
+            bmp = new_object("android/graphics/Bitmap");
+            pin(bmp);
+            g_bitmaps[bmp] = Bitmap{256, 256, pixels};
+        }
+        std::memcpy(g_guest_mem + g_bitmaps[bmp].pixels, raw.data(), raw.size());
+        return bmp;
+    }
+''')
+_s = (root / _JNI).read_text()
+if "#include <cstdlib>" not in _s:
+    (root / _JNI).write_text(_s.replace("#include <", "#include <cstdlib>\n#include <", 1))
+edit(_M, '    A::set_text_rasterizer(rasterize);\n',
+     '    A::set_text_rasterizer(rasterize);\n    setenv("SAART_AVATAR", (base + "/avatar.rgba").c_str(), 1);\n')
+
+# o launcher grava tambem os pixels crus, que o jogo le
+_s = (root / _J).read_text(encoding="utf-8")
+def _java(old, new):
+    global _s
+    assert _s.count(old) == 1, old
+    _s = _s.replace(old, new)
+_java('    void showPhoto() {\n', r'''    File avatarRaw() { return new File(getExternalFilesDir(null), "avatar.rgba"); }
+
+    void writeRaw(Bitmap b) throws IOException {
+        Bitmap c = b.copy(Bitmap.Config.ARGB_8888, false);
+        java.nio.ByteBuffer pixels = java.nio.ByteBuffer.allocate(PHOTO_SIZE * PHOTO_SIZE * 4);
+        c.copyPixelsToBuffer(pixels);
+        try (OutputStream o = new FileOutputStream(avatarRaw())) {
+            o.write(pixels.array());
+        }
+    }
+
+    void showPhoto() {
+        if (avatar().isFile() && !avatarRaw().isFile()) {  // foto salva pela versao anterior
+            Bitmap old = android.graphics.BitmapFactory.decodeFile(avatar().getPath());
+            if (old != null) try { writeRaw(old); } catch (IOException e) { avatarRaw().delete(); }
+        }
+''')
+_java('            b.compress(Bitmap.CompressFormat.PNG, 100, o);\n',
+      '            b.compress(Bitmap.CompressFormat.PNG, 100, o);\n            writeRaw(b);\n')
+_java('v -> { avatar().delete(); showPhoto(); }', 'v -> { avatar().delete(); avatarRaw().delete(); showPhoto(); }')
+(root / _J).write_text(_s, encoding="utf-8")
