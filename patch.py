@@ -2881,8 +2881,9 @@ _locale_anchor = '    setvbuf(stderr, nullptr, _IOLBF, 0);\n'
 _locale_code = r'''    setvbuf(stderr, nullptr, _IOLBF, 0);
 
     // O runtime emula AConfiguration; transmitir o locale real do Android antes do boot.
-    if (state->activity && state->activity->env) {
-        JNIEnv* env = state->activity->env;
+    // activity->env e da thread principal do Java; android_main roda em outra thread.
+    if (JNIEnv* jni = env()) {
+        JNIEnv* env = jni;
         jclass locale_cls = env->FindClass("java/util/Locale");
         if (locale_cls) {
             jmethodID get_default = env->GetStaticMethodID(locale_cls, "getDefault", "()Ljava/util/Locale;");
@@ -3064,6 +3065,7 @@ std::shared_ptr<ObbView> ObbView::open(const std::string& obb_path, const std::s
         return nullptr;
     }
     m->base.push_back(0);
+    size_t addon_layer = (size_t)-1;
     for (const std::string& p : extra) {
         auto z = std::make_unique<Zip>();
         if (!z->load(p)) {
@@ -3071,6 +3073,8 @@ std::shared_ptr<ObbView> ObbView::open(const std::string& obb_path, const std::s
             if (z->f) std::fclose(z->f);
             continue;
         }
+        const size_t layer_index = m->layers.size();
+        if (p == addon_path) addon_layer = layer_index;
         m->base.push_back(m->base.back() + m->layers.back()->cd_offset);
         m->layers.push_back(std::move(z));
     }
@@ -3084,6 +3088,17 @@ std::shared_ptr<ObbView> ObbView::open(const std::string& obb_path, const std::s
             if (marker(e.first)) winner.erase(e.first.substr(kDeletePrefix.size()));
         for (auto& e : m->layers[i]->entries)
             if (!marker(e.first)) winner[e.first] = i;
+    }
+    if (addon_layer != (size_t)-1) {
+        // Com SASRT+ ativo, nao deixar arquivos de idioma exclusivos do OBB vencerem.
+        static const std::set<std::string> lang_codes = {"EN", "CH", "RU", "PO", "PT", "SP", "JP", "FR", "GE", "IT", "KO"};
+        for (auto it = winner.begin(); it != winner.end();) {
+            const std::string& name = it->first;
+            const bool lang_stz = name.size() >= 7 && name.compare(name.size() - 4, 4, ".stz") == 0 &&
+                name[name.size() - 7] == '_' && lang_codes.count(name.substr(name.size() - 6, 2));
+            if (it->second == 0 && lang_stz) it = winner.erase(it);
+            else ++it;
+        }
     }
     size_t count = 0, added = 0;
     for (size_t i = 0; i < m->layers.size(); ++i) {
@@ -3103,27 +3118,52 @@ std::shared_ptr<ObbView> ObbView::open(const std::string& obb_path, const std::s
             if (i) ++added;
         }
     }
-    // Fallback de idioma: se a variante _XX.stz nao existir, expor a _EN no nome dela.
+    // Com SASRT+ ativo, arquivos de idioma e fallback EN sao obtidos exclusivamente
+    // da camada SASRT+; nao reutilizar variantes localizadas que existam apenas no OBB.
     size_t aliases = 0;
     const char* selected = std::getenv("SAART_GAME_LANGUAGE");
     const std::string language = selected ? selected : "";
     static const std::set<std::string> supported = {"CH", "RU", "PT", "SP", "JP", "FR", "GE", "IT", "KO"};
+    static const std::set<std::string> language_suffixes = {"EN", "CH", "RU", "PO", "PT", "SP", "JP", "FR", "GE", "IT", "KO"};
+    const auto is_language_stz = [&](const std::string& name) {
+        if (name.size() < 7 || name.compare(name.size() - 4, 4, ".stz") != 0) return false;
+        const std::string code = name.substr(name.size() - 6, 2);
+        return name[name.size() - 7] == '_' && language_suffixes.count(code) != 0;
+    };
     if (supported.count(language)) {
-        const std::string suffix = language == "PT" ? "PO" : language;  // mesmo tamanho de "EN"
-        for (const auto& w : winner) {
-            const std::string& en = w.first;
-            if (en.size() < 7 || en.compare(en.size() - 7, 7, "_EN.stz") != 0) continue;
-            const std::string local = en.substr(0, en.size() - 7) + "_" + suffix + ".stz";
-            if (local.size() != en.size() || winner.count(local)) continue;
-            Zip& z = *m->layers[w.second];
-            for (auto& e : z.entries) {
-                if (e.first != en) continue;
-                const size_t n = z.record_size(e.second), at = m->tail.size();
-                m->tail.insert(m->tail.end(), z.cd.begin() + (long)e.second, z.cd.begin() + (long)(e.second + n));
+        const std::string suffix = language == "PT" ? "PO" : language;
+        if (addon_layer != (size_t)-1) {
+            // Fallback estrito: duplicar o registro _EN.stz que esta dentro do SASRT+.
+            Zip& source = *m->layers[addon_layer];
+            for (const auto& e : source.entries) {
+                const std::string& en = e.first;
+                if (en.size() < 7 || en.compare(en.size() - 7, 7, "_EN.stz") != 0) continue;
+                const std::string local = en.substr(0, en.size() - 7) + "_" + suffix + ".stz";
+                if (winner.count(local)) continue;
+                const size_t n = source.record_size(e.second), at = m->tail.size();
+                m->tail.insert(m->tail.end(), source.cd.begin() + (long)e.second,
+                               source.cd.begin() + (long)(e.second + n));
                 std::memcpy(&m->tail[at + 46], local.data(), local.size());
-                put32(&m->tail[at + 42], (uint32_t)(u32(&m->tail[at + 42]) + m->base[w.second]));
+                put32(&m->tail[at + 42], (uint32_t)(u32(&m->tail[at + 42]) + m->base[addon_layer]));
                 ++aliases;
-                break;
+            }
+        } else {
+            // Sem SASRT+, manter o fallback historico baseado no OBB/mods.
+            for (const auto& w : winner) {
+                const std::string& en = w.first;
+                if (en.size() < 7 || en.compare(en.size() - 7, 7, "_EN.stz") != 0) continue;
+                const std::string local = en.substr(0, en.size() - 7) + "_" + suffix + ".stz";
+                if (winner.count(local)) continue;
+                Zip& z = *m->layers[w.second];
+                for (auto& e : z.entries) {
+                    if (e.first != en) continue;
+                    const size_t n = z.record_size(e.second), at = m->tail.size();
+                    m->tail.insert(m->tail.end(), z.cd.begin() + (long)e.second, z.cd.begin() + (long)(e.second + n));
+                    std::memcpy(&m->tail[at + 46], local.data(), local.size());
+                    put32(&m->tail[at + 42], (uint32_t)(u32(&m->tail[at + 42]) + m->base[w.second]));
+                    ++aliases;
+                    break;
+                }
             }
         }
         if (aliases) host_log("[obb] language fallback: " + std::to_string(aliases) + " " + language + " STZ mapped to English\n");
