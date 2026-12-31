@@ -814,10 +814,10 @@ public class LauncherActivity extends Activity {
         box.addView(play);
 
         // Seletor de idioma usando os codigos internos reconhecidos pelo jogo.
-        final String[] languageLabels = {"Chinese (Ch)", "Russian (Ru)", "Portuguese (Pt)",
+        final String[] languageLabels = {"Chinese (Ch)", "Russian (Ru)", "Portuguese (Po)",
                 "Spanish (Sp)", "English (En)", "Japanese (Jp)", "French (Fr)",
                 "German (Ge)", "Italian (It)", "Korean (Ko)"};
-        final String[] languageCodes = {"CH", "RU", "PT", "SP", "EN", "JP", "FR", "GE", "IT", "KO"};
+        final String[] languageCodes = {"CH", "RU", "PO", "SP", "EN", "JP", "FR", "GE", "IT", "KO"};
         TextView languageTitle = new TextView(this);
         languageTitle.setText(t("Idioma do jogo", "Game language"));
         box.addView(languageTitle);
@@ -2886,7 +2886,7 @@ _locale_code = r'''    setvbuf(stderr, nullptr, _IOLBF, 0);
         if (FILE* lf = fopen((base + "/userdata/language.txt").c_str(), "r")) {
             char value[16] = {0};
             if (fscanf(lf, "%15s", value) == 1) {
-                static const char* valid[] = {"CH", "RU", "PT", "SP", "EN", "JP", "FR", "GE", "IT", "KO"};
+                static const char* valid[] = {"CH", "RU", "PO", "SP", "EN", "JP", "FR", "GE", "IT", "KO"};
                 for (const char* code : valid) {
                     if (strcmp(value, code) == 0) { strcpy(selected, code); break; }
                 }
@@ -2895,7 +2895,7 @@ _locale_code = r'''    setvbuf(stderr, nullptr, _IOLBF, 0);
         }
         struct LanguageMap { const char* code; const char* language; const char* country; };
         static const LanguageMap language_map[] = {
-            {"CH", "zh", "CN"}, {"RU", "ru", "RU"}, {"PT", "pt", "BR"},
+            {"CH", "zh", "CN"}, {"RU", "ru", "RU"}, {"PO", "pt", "BR"},
             {"SP", "es", "ES"}, {"EN", "en", "US"}, {"JP", "ja", "JP"},
             {"FR", "fr", "FR"}, {"GE", "de", "DE"}, {"IT", "it", "IT"},
             {"KO", "ko", "KR"}
