@@ -89,17 +89,19 @@ jobs:
       - name: Gerar listas de análise
         working-directory: src
         run: |
-          mkdir -p analysis ../export
+          mkdir -p analysis
+          GHIDRA_PROJECT_DIR="$RUNNER_TEMP/ghidra-project"
+          EXPORT_DIR="$GITHUB_WORKSPACE/export"
+          mkdir -p "$GHIDRA_PROJECT_DIR" "$EXPORT_DIR"
           python tools/data_tables.py
           python tools/cheat_syms.py original/lib/armeabi-v7a/libASN_App_Android_10_Unity.so
-          H=../ghidra/support/analyzeHeadless
-          if [ "$RUNNER_OS" = Windows ]; then H=$H.bat; fi
-          mkdir -p ../gp ../export
-          $H ../gp saart \
+          H="$GITHUB_WORKSPACE/ghidra/support/analyzeHeadless"
+          if [ "$RUNNER_OS" = Windows ]; then H="$H.bat"; fi
+          "$H" "$GHIDRA_PROJECT_DIR" saart \
             -import original/lib/armeabi-v7a/libASN_App_Android_10_Unity.so \
-            -scriptPath tools/ghidra -postScript ExportListing.java ../export
-          python tools/pcrel_code_addrs.py ../export
-          python tools/m1_analyze.py ../export
+            -scriptPath tools/ghidra -postScript ExportListing.java "$EXPORT_DIR"
+          python tools/pcrel_code_addrs.py "$EXPORT_DIR"
+          python tools/m1_analyze.py "$EXPORT_DIR"
 
       - name: Recompilar ARM32 -> C
         working-directory: src
