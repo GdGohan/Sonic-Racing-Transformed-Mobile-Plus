@@ -3,7 +3,7 @@
 import pathlib, sys
 
 if len(sys.argv) < 2:
-    sys.exit("Uso: python3 patch.py <pasta_do_repo> [android-arm64|android-x86_64|ios|windows|linux]")
+    sys.exit("Uso: python3 patch.py <pasta_do_repo> [android-arm64|android-armv7|android-x86_64|ios|windows|linux]")
 
 root = pathlib.Path(sys.argv[1]).resolve()
 if not root.is_dir():
@@ -25,9 +25,9 @@ def write(rel, text):
     p.parent.mkdir(parents=True, exist_ok=True)
     p.write_text(text)
 
-# plataforma: python3 patch.py <repo> [android-arm64|android-x86_64|ios|windows|linux]
+# plataforma: python3 patch.py <repo> [android-arm64|android-armv7|android-x86_64|ios|windows|linux]
 PLATFORM = sys.argv[2] if len(sys.argv) > 2 else "android-arm64"
-if PLATFORM not in ("android-arm64", "android-x86_64", "ios", "windows", "linux"):
+if PLATFORM not in ("android-arm64", "android-armv7", "android-x86_64", "ios", "windows", "linux"):
     sys.exit(f"patch.py: plataforma desconhecida: {PLATFORM}")
 
 # ---- crash do multiplayer: "call at 0x004e0f94 returned to 0x0f4e0f98" ----
@@ -2862,7 +2862,7 @@ edit(_J, '    File original() {', r'''    void btMenu(final File file, final But
     File original() {''')
 
 # ---- x86_64: o libadrenotools (driver Vulkan importado) so existe em arm64 ----
-if PLATFORM == "android-x86_64":
+if PLATFORM in ("android-x86_64", "android-armv7"):
     edit(_M, '#include <adrenotools/driver.h>\n', '#if defined(__aarch64__)\n#include <adrenotools/driver.h>\n#endif\n')
     _t = (root / _M).read_text()
     _a = _t.index("void load_custom_driver(const std::string& internal) {\n")
@@ -3572,3 +3572,46 @@ if '{"vsync",' not in _s:
     _s = _s.replace(_old, _old + ' {"vsync", "Quadros e extras", "Frames and extras"},')
     (root / _J).write_text(_s, encoding="utf-8")
 print("patch.py: graficos (vsync e limitador) ok")
+
+# ---- 32 bits (armeabi-v7a), EXPERIMENTAL ----
+# O mesmo codigo recompilado, com o mapa de memoria do jogo compactado para caber num processo de 32 bits.
+if PLATFORM == "android-armv7":
+    _LAY = "runtime/guest_layout.h"
+    edit(_LAY, "constexpr uint32_t kHeapBase = 0x10000000;\nconstexpr uint32_t kHeapLimit = 0x70000000;\n",
+         "constexpr uint32_t kHeapBase = 0x01000000;   // 32 bits: heap de 624 MiB\n"
+         "constexpr uint32_t kHeapLimit = 0x28000000;\n")
+    edit(_LAY, "constexpr uint32_t kMainStackTop = 0x7F000000;", "constexpr uint32_t kMainStackTop = 0x30000000;")
+    edit("runtime/guest_memory.h", "static constexpr uint64_t kSmallSpaceSize = 1ull << 31;",
+         "static constexpr uint64_t kSmallSpaceSize = 0x30000000ull;  // 32 bits: 768 MiB")
+    _MEM = "runtime/guest_memory.cpp"
+    edit(_MEM, "    if (!force_small)\n        base_ =", "    if (!force_small && sizeof(void*) > 4)\n        base_ =")
+    # guarda pequena: nao gastar outro bloco grande do pouco espaco de enderecos
+    edit(_MEM, "for (uint64_t g = kSmallSpaceSize; g >=", "for (uint64_t g = 64ull << 20; g >=")
+    # 1 << 32 nao cabe em uintptr_t de 32 bits
+    for _f in ("runtime/gl_shadows.cpp", "runtime/gles_host.cpp"):
+        _s = (root / _f).read_text(encoding="utf-8")
+        (root / _f).write_text(_s.replace("uintptr_t(1) << 32", "uint64_t(1) << 32"), encoding="utf-8")
+    # arquivos grandes (OBB + SASRT+ podem passar de 2 GiB). fseeko de 64 bits so existe no Android 7 em 32 bits,
+    # entao o OBB virtual le direto pelo descritor com lseek64/read (desde o Android 5).
+    _s = (root / _OV).read_text(encoding="utf-8")
+    _s = _s.replace("std::fseek(", "seek64(").replace("std::fread(", "read64(").replace("(uint64_t)std::ftell(f)", "tell64(f)")
+    _s = "\n".join(_l.replace("(long)", "(off64_t)") if "seek64(" in _l else _l for _l in _s.split("\n"))
+    _helpers = r"""
+// 32 bits: offsets de 64 bits sem stdio (todas as leituras destes arquivos passam por aqui)
+static int seek64(std::FILE* f, off64_t off, int whence) { return lseek64(fileno(f), off, whence) < 0 ? -1 : 0; }
+static uint64_t tell64(std::FILE* f) { return (uint64_t)lseek64(fileno(f), 0, SEEK_CUR); }
+static size_t read64(void* dst, size_t size, size_t count, std::FILE* f) {
+    size_t done = 0;
+    const size_t want = size * count;
+    while (done < want) {
+        const ssize_t r = ::read(fileno(f), (uint8_t*)dst + done, want - done);
+        if (r <= 0) break;
+        done += (size_t)r;
+    }
+    return size ? done / size : 0;
+}
+"""
+    assert _s.count("namespace guest {\n") >= 1 and "std::ftell(" not in _s
+    _s = _s.replace("namespace guest {\n", "#include <sys/types.h>\n#include <unistd.h>\n" + _helpers + "\nnamespace guest {\n", 1)
+    (root / _OV).write_text(_s, encoding="utf-8")
+    print("patch.py: 32 bits (experimental) ok")
