@@ -2485,3 +2485,74 @@ edit(_J, '        box.addView(noFace);\n', r'''        box.addView(noFace);
         box.addView(peer);
         box.setFocusableInTouchMode(true);  // o teclado nao abre sozinho
 ''')
+
+# ---- diagnostico do save: cada caminho do jogo vai uma vez para o run.log (gravacao, ou leitura e se existe) ----
+edit(_IO, '    *host_path = host_config().run_dir + p;\n    return true;\n', r'''    *host_path = host_config().run_dir + p;
+    {
+        static std::mutex m;
+        static std::set<std::string> seen;
+        std::lock_guard<std::mutex> lk(m);
+        if (seen.size() < 200 && seen.insert((write ? "w" : "r") + p).second) {
+            std::error_code ec;
+            std::fprintf(stderr, "[save] %s %s (%s)\n", write ? "gravar" : "ler", p.c_str(),
+                         fs::exists(*host_path, ec) ? "existe" : "nao existe");
+        }
+    }
+    return true;
+''')
+
+# ---- com o LAN ligado, o balao volta a ser o Multiplayer original (o port o trocava por Corrida Rapida) ----
+_QR = "runtime/quick_race.cpp"
+edit(_QR, 'void quick_race_tap(CPUState* c) {\n    if (c->r[1] != kBubbleArea) return fn_004c03c8_orig(c);\n', r'''void quick_race_tap(CPUState* c) {
+    if (c->r[1] != kBubbleArea) return fn_004c03c8_orig(c);
+    if (std::getenv("SAART_LAN")) {  // multiplayer original, sem a trava de desbloqueio
+        g_in_tap = true;
+        fn_004c03c8_orig(c);
+        g_in_tap = false;
+        return;
+    }
+''')
+edit(_QR, 'void quick_race_menu(CPUState* c, uint32_t menu) {\n',
+     'void quick_race_menu(CPUState* c, uint32_t menu) {\n    if (std::getenv("SAART_LAN")) return;  // rotulo e icone originais\n')
+# fora do toque a trava tambem sai, para o balao nao aparecer bloqueado
+edit(_QR, '    if (!g_in_tap) return fn_004c0398_orig(c);\n',
+     '    if (!g_in_tap && !std::getenv("SAART_LAN")) return fn_004c0398_orig(c);\n')
+
+# ---- nome do jogador (aparece na licenca), escolhido no launcher ----
+edit(_JNI, '    if (n == "getOwnerName") return new_string("Player");\n', r'''    if (n == "getOwnerName") {
+        const char* name = std::getenv("SAART_NAME");
+        return new_string(name ? name : "Player");
+    }
+''')
+edit(_M, '    A::set_text_rasterizer(rasterize);\n', r'''    A::set_text_rasterizer(rasterize);
+    if (FILE* f = fopen((base + "/playername.txt").c_str(), "r")) {
+        char name[64] = {0};
+        if (fgets(name, sizeof name, f) && name[0] && name[0] != '\n') {
+            name[strcspn(name, "\r\n")] = 0;
+            setenv("SAART_NAME", name, 1);
+        }
+        fclose(f);
+    }
+''')
+edit(_J, '        box.addView(noFace);\n', r'''        box.addView(noFace);
+        final android.widget.EditText nick = new android.widget.EditText(this);
+        nick.setSingleLine(true);
+        nick.setHint(t("Nome do jogador (Player)", "Player name (Player)"));
+        nick.setFilters(new android.text.InputFilter[] {new android.text.InputFilter.LengthFilter(15)});
+        final File nickFile = new File(getExternalFilesDir(null), "playername.txt");
+        try (java.io.BufferedReader r = new java.io.BufferedReader(new java.io.InputStreamReader(
+                new java.io.FileInputStream(nickFile), "UTF-8"))) {
+            nick.setText(r.readLine());
+        } catch (IOException e) { /* ainda nao salvo */ }
+        nick.addTextChangedListener(new android.text.TextWatcher() {
+            public void beforeTextChanged(CharSequence s, int a, int b, int c) { }
+            public void onTextChanged(CharSequence s, int a, int b, int c) { }
+            public void afterTextChanged(android.text.Editable s) {
+                try (java.io.Writer w = new java.io.OutputStreamWriter(new FileOutputStream(nickFile), "UTF-8")) {
+                    w.write(s.toString().trim());
+                } catch (IOException e) { /* sem armazenamento */ }
+            }
+        });
+        box.addView(nick);
+        box.setFocusableInTouchMode(true);
+''')
