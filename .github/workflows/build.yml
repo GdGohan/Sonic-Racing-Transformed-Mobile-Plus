@@ -142,6 +142,48 @@ jobs:
           path: ${{ runner.temp }}/saart-source/
           retention-days: 7
           
+      - name: Instalar ANGLE correspondente à ABI
+        if: startsWith(matrix.platform, 'android')
+        working-directory: src
+        env:
+          GH_TOKEN: ${{ secrets.GH_PAT }}
+        run: |
+          mkdir -p "out/lib/$ABI"
+          mkdir -p "$RUNNER_TEMP/angle/extracted"
+
+          ZIP="angle-${ABI}.zip"
+
+          echo "Arquitetura: $ABI"
+          echo "Pacote esperado: $ZIP"
+
+          if [ "$ABI" = x86_64 ]; then
+            echo "ANGLE não configurado para x86_64."
+            exit 0
+          fi
+
+          if gh release download assets \
+            --repo GdGohan/private-assets \
+            --pattern "$ZIP" \
+            --dir "$RUNNER_TEMP/angle"; then
+
+            unzip -q "$RUNNER_TEMP/angle/$ZIP" \
+              -d "$RUNNER_TEMP/angle/extracted"
+
+            ANGLE_DIR="$RUNNER_TEMP/angle/extracted/$ABI"
+
+            test -f "$ANGLE_DIR/libEGL_angle.so"
+            test -f "$ANGLE_DIR/libGLESv2_angle.so"
+
+            cp "$ANGLE_DIR/libEGL_angle.so" "out/lib/$ABI/"
+            cp "$ANGLE_DIR/libGLESv2_angle.so" "out/lib/$ABI/"
+
+            echo "ANGLE instalado com sucesso."
+
+          else
+            echo "::warning::ANGLE não encontrado para $ABI."
+            echo "Continuando sem ANGLE."
+          fi
+          
       - name: Empacotar e assinar
         if: startsWith(matrix.platform, 'android')
         working-directory: src
@@ -153,9 +195,6 @@ jobs:
           mkdir -p out/lib/$ABI
           cp build-android/libsaart.so out/lib/$ABI/
           find build-android \( -name libmain_hook.so -o -name libhook_impl.so \) -exec cp {} out/lib/$ABI/ \;
-          # ANGLE opcional: libEGL_angle.so e libGLESv2_angle.so na release privada
-          [ "$ABI" != arm64-v8a ] || GH_TOKEN=${{ secrets.GH_PAT }} gh release download assets --repo GdGohan/private-assets \
-            --pattern 'lib*_angle.so' --dir out/lib/$ABI || echo "APK sem ANGLE"
           $ANDROID_NDK_LATEST_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip --strip-debug out/lib/$ABI/libsaart.so
 
           # ícone do seu game.apk (reserva: own_icon.png do repositório)

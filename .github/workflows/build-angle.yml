@@ -1,43 +1,121 @@
-name: ANGLE Android arm64
-on: workflow_dispatch
+name: ANGLE Android ARM
+
+on:
+workflow_dispatch:
+
 jobs:
-  angle:
-    runs-on: ubuntu-latest
-    timeout-minutes: 350
-    steps:
-      - name: Liberar espaco
-        run: sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /opt/hostedtoolcache/CodeQL
-      - name: Baixar e compilar ANGLE
-        run: |
-          git clone --depth 1 https://chromium.googlesource.com/chromium/tools/depot_tools.git
-          export PATH="$PWD/depot_tools:$PATH"
-          mkdir angle && cd angle
-          fetch --no-history angle
-          echo "target_os = ['android']" >> .gclient
-          gclient sync --no-history
-          sudo ./build/install-build-deps.sh --android --no-prompt
-          # aceita o libvulkan ja aberto pelo app (driver Turnip / PanVK importado)
-          python3 - <<'PY'
-          p = "src/common/vulkan/libvulkan_loader.cpp" if __import__("os").path.exists("src/common/vulkan/libvulkan_loader.cpp") else "angle/src/common/vulkan/libvulkan_loader.cpp"
-          s = open(p).read()
-          old = "void *OpenLibVulkan()\n{\n"
-          assert old in s, "o ANGLE mudou: OpenLibVulkan nao encontrado"
-          s = s.replace(old, old + """#pragma clang diagnostic push
-          #pragma clang diagnostic ignored "-Weverything"
-              if (const char *env = getenv("SAART_LIBVULKAN_HANDLE"))
-              {
-                  void *handle = nullptr;
-                  if (sscanf(env, "%p", &handle) == 1 && handle)
-                      return handle;
-              }
-          #pragma clang diagnostic pop
-          """)
-          s = s.replace('#include "common/system_utils.h"', '#include <cstdio>\n#include <cstdlib>\n#include "common/system_utils.h"')
-          open(p, "w").write(s)
-          PY
-          gn gen out/a --args='target_os="android" target_cpu="arm64" is_debug=false is_component_build=false angle_enable_vulkan=true angle_libs_suffix="_angle" symbol_level=0'
-          autoninja -C out/a libEGL libGLESv2 || { echo "===== ERRO COMPLETO ====="; cat out/a/siso_output; exit 1; }
-      - uses: actions/upload-artifact@v4
-        with:
-          name: angle-arm64
-          path: angle/out/a/lib*_angle.so
+angle:
+runs-on: ubuntu-latest
+timeout-minutes: 350
+
+strategy:
+  fail-fast: false
+  matrix:
+    include:
+      - abi: armeabi-v7a
+        cpu: arm
+      - abi: arm64-v8a
+        cpu: arm64
+
+name: ANGLE ${{ matrix.abi }}
+
+steps:
+  - name: Liberar espaço
+    run: |
+      sudo rm -rf /usr/share/dotnet /opt/ghc \
+        /usr/local/lib/android /opt/hostedtoolcache/CodeQL
+
+  - name: Baixar ANGLE
+    run: |
+      git clone --depth 1 \
+        https://chromium.googlesource.com/chromium/tools/depot_tools.git
+
+      export PATH="$PWD/depot_tools:$PATH"
+
+      fetch --no-history angle
+
+      cd angle
+
+      echo "target_os = ['android']" >> .gclient
+      gclient sync --no-history
+
+  - name: Instalar dependências
+    working-directory: angle
+    run: |
+      sudo ./build/install-build-deps.sh \
+        --android --no-prompt
+
+  - name: Modificar Vulkan Loader
+    working-directory: angle
+    run: |
+      python3 - <<'PY'
+      import os
+
+      p = "src/common/vulkan/libvulkan_loader.cpp"
+
+      s = open(p).read()
+
+      old = "void *OpenLibVulkan()\n{\n"
+
+      assert old in s, "OpenLibVulkan não encontrado"
+
+      injection = """
+          if (const char *env = getenv("SAART_LIBVULKAN_HANDLE"))
+          {
+              void *handle = nullptr;
+              if (sscanf(env, "%p", &handle) == 1 && handle)
+                  return handle;
+          }
+      """
+
+      s = s.replace(old, old + injection)
+
+      s = s.replace(
+          '#include "common/system_utils.h"',
+          '#include <cstdio>\\n#include <cstdlib>\\n'
+          '#include "common/system_utils.h"'
+      )
+
+      open(p, "w").write(s)
+      PY
+
+  - name: Gerar configuração GN
+    working-directory: angle
+    run: |
+      gn gen out/android --args='
+        target_os="android"
+        target_cpu="${{ matrix.cpu }}"
+        is_debug=false
+        is_component_build=false
+        angle_enable_vulkan=true
+        angle_libs_suffix="_angle"
+        symbol_level=0
+      '
+
+  - name: Compilar ANGLE
+    working-directory: angle
+    run: |
+      autoninja -C out/android libEGL libGLESv2
+
+  - name: Empacotar bibliotecas
+    working-directory: angle
+    run: |
+      mkdir -p package/${{ matrix.abi }}
+
+      cp out/android/libEGL_angle.so \
+        package/${{ matrix.abi }}/
+
+      cp out/android/libGLESv2_angle.so \
+        package/${{ matrix.abi }}/
+
+      cd package
+
+      zip -9 -r \
+        ../angle-${{ matrix.abi }}.zip \
+        ${{ matrix.abi }}
+
+  - uses: actions/upload-artifact@v4
+    with:
+      name: angle-${{ matrix.abi }}
+      path: angle/angle-${{ matrix.abi }}.zip
+      retention-days: 30
