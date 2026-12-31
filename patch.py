@@ -2,7 +2,17 @@
 """Adiciona o front end Android (GdGohan Edition) ao clone. Uso: python3 patch.py <pasta_do_repo>"""
 import pathlib, sys
 
+if len(sys.argv) < 2:
+    sys.exit("Uso: python3 patch.py <pasta_do_repo> [android-arm64|android-x86_64|ios|windows|linux]")
+
+if len(sys.argv) < 2:
+    sys.exit("Uso: python3 patch.py <pasta_do_repo> [android-arm64|android-x86_64|ios|windows|linux]")
+
 root = pathlib.Path(sys.argv[1]).resolve()
+if not root.is_dir():
+    sys.exit(f"patch.py: repositorio nao encontrado: {root}")
+if not root.is_dir():
+    sys.exit(f"patch.py: repositorio nao encontrado: {root}")
 
 def edit(rel, old, new):
     p = root / rel
@@ -1154,7 +1164,7 @@ MANIFEST = '''<?xml version="1.0" encoding="utf-8"?>
     <uses-permission android:name="android.permission.VIBRATE"/>
     <uses-feature android:glEsVersion="0x00020000" android:required="true"/>
     <application android:label="SASRT GdGohan Edition" android:hasCode="true" android:icon="@mipmap/ic_launcher" android:isGame="true"
-        android:allowAudioPlaybackCapture="true" android:maxAspectRatio="4.0"
+        android:allowAudioPlaybackCapture="true" android:maxAspectRatio="4.0" android:isGame="true"
         android:extractNativeLibs="true">
         <meta-data android:name="android.max_aspect" android:value="4.0"/>
         <activity android:name=".LauncherActivity" android:exported="true"
@@ -2831,3 +2841,45 @@ if PLATFORM == "android-x86_64":
     (root / _M).write_text(_t[:_o] + "#if defined(__aarch64__)\n" + _t[_o:_b] + "\n#else\n    (void)internal;\n#endif" + _t[_b:])
     edit("CMakeLists.txt", "  add_subdirectory(${CMAKE_SOURCE_DIR}/libadrenotools adrenotools)\n", "")
     edit("CMakeLists.txt", "PRIVATE runtime adrenotools android", "PRIVATE runtime android")
+
+
+# ---- correcoes finais: multiplayer real e apresentacao de frames ----
+_QR = "runtime/quick_race.cpp"
+_qr_path = root / _QR
+_qr_text = _qr_path.read_text(encoding="utf-8")
+# LAN nao pode passar pelo override que libera o botao apenas para Quick Race.
+_qr_text = _qr_text.replace(
+    'if (!g_in_tap && !std::getenv("SAART_LAN")) return fn_004c0398_orig(c);',
+    'if (!g_in_tap || std::getenv("SAART_LAN")) return fn_004c0398_orig(c);', 1)
+# Corrige tanto a versao original quanto a variante que o proprio patch.py injeta.
+import re
+_qr_text, _n = re.subn(
+    r'(void quick_race_tap\(CPUState\* c\) \{\n\s*if \(c->r\[1\] != kBubbleArea\) return fn_004c03c8_orig\(c\);\n)\s*if \(std::getenv\("SAART_LAN"\)\) \{.*?\n\s*\}\n(?=\s*if \(finished_races\(\)\.empty\(\)\))',
+    r'\1    if (std::getenv("SAART_LAN")) {\n        host_log("[multiplayer] toque encaminhado ao menu original\\n");\n        return fn_004c03c8_orig(c);\n    }\n',
+    _qr_text, count=1, flags=re.S)
+if _n == 0 and 'host_log("[multiplayer] toque encaminhado ao menu original' not in _qr_text:
+    sys.exit("patch.py: nao foi possivel corrigir o encaminhamento de quick_race_tap")
+_qr_path.write_text(_qr_text, encoding="utf-8")
+
+# Nao suprimir eglSwapBuffers em frames classificados como repetidos.
+_GL = "runtime/gles_host.cpp"
+_gl_path = root / _GL
+_gl_text = _gl_path.read_text(encoding="utf-8")
+_gl_old = 'g_skip_present = frozen && now_ms() - g_driving_ms.load() < 500;'
+_gl_new = 'g_skip_present = false;  // SASRT+: preservar todos os swaps e a cadencia de apresentacao'
+if _gl_old in _gl_text:
+    _gl_text = _gl_text.replace(_gl_old, _gl_new, 1)
+elif _gl_new not in _gl_text:
+    sys.exit("patch.py: gles_host.cpp mudou: regra g_skip_present nao encontrada")
+_gl_path.write_text(_gl_text, encoding="utf-8")
+
+# Diagnostico do estado LAN lido no arranque.
+_M = "platform/android/android_main.cpp"
+_m_path = root / _M
+_m_text = _m_path.read_text(encoding="utf-8")
+_anchor = '        setenv("SAART_LAN", "1", 1);\n'
+_log = '        setenv("SAART_LAN", "1", 1);\n        fprintf(stderr, "[multiplayer] LAN/VPN ativado; menu original habilitado\\n");\n'
+if _anchor in _m_text and _log not in _m_text:
+    _m_text = _m_text.replace(_anchor, _log, 1)
+_m_path.write_text(_m_text, encoding="utf-8")
+print("patch.py: correcoes finais aplicadas (multiplayer e frame presentation)")
