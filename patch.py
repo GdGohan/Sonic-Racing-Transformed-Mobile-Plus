@@ -2869,7 +2869,7 @@ if PLATFORM in ("android-x86_64", "android-armv7"):
     _b = _t.index("\n}\n", _a)
     _o = _t.index("{\n", _a) + 2
     (root / _M).write_text(_t[:_o] + "#if defined(__aarch64__)\n" + _t[_o:_b] + "\n#else\n    (void)internal;\n#endif" + _t[_b:])
-    edit("CMakeLists.txt", "  add_subdirectory(${CMAKE_SOURCE_DIR}/libadrenotools adrenotools)\n", "")
+    edit("CMakeLists.txt", "  add_subdirectory(${CMAKE_SOURCE_DIR}/libadrenotools adrenotools)\n", "  # libadrenotools: so em arm64\n")
     edit("CMakeLists.txt", "PRIVATE runtime adrenotools android", "PRIVATE runtime android")
 
 
