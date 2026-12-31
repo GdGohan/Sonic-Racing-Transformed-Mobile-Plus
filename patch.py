@@ -18,6 +18,48 @@ def write(rel, text):
     p.parent.mkdir(parents=True, exist_ok=True)
     p.write_text(text)
 
+# plataforma: python3 patch.py <repo> [android-arm64|android-x86_64|ios|windows|linux]
+PLATFORM = sys.argv[2] if len(sys.argv) > 2 else "android-arm64"
+if PLATFORM not in ("android-arm64", "android-x86_64", "ios", "windows", "linux"):
+    sys.exit(f"patch.py: plataforma desconhecida: {PLATFORM}")
+
+# ---- crash do multiplayer: "call at 0x004e0f94 returned to 0x0f4e0f98" ----
+# Network_SetAvailableUpgrades (0x005626d0 = arquivo 0x5526d0 + 0x10000) marca um bit por upgrade num buffer de
+# 40 bytes na pilha (320 bits, o tamanho enviado pela rede) sem conferir o limite. Com mais de 320 upgrades,
+# os bits passam do buffer e sujam o endereco de retorno. Limita a contagem a 320 so durante essa funcao.
+edit("tools/lift_overrides.txt", "# guest address   name                                    why\n",
+     "# guest address   name                                    why\n"
+     "0x005626d0        _Z28Network_SetAvailableUpgradesv          limita o bitmask a 320 upgrades (overrides.cpp)\n")
+_p = root / "runtime/overrides.cpp"
+if "upgrades_capped" not in _p.read_text():
+    _p.write_text(_p.read_text() + r'''
+extern "C" {
+void fn_005626d0_orig(CPUState* c);
+extern void (*override_fn_005626d0)(CPUState* c);
+}
+namespace {
+void upgrades_capped(CPUState* c) {
+    uint32_t p, mgr, n = 0;
+    std::memcpy(&p, g_guest_mem + 0x947448u, 4);  // GOT -> ponteiro global do gerenciador de upgrades
+    std::memcpy(&mgr, g_guest_mem + p, 4);
+    if (mgr) std::memcpy(&n, g_guest_mem + mgr + 0xa8, 4);
+    const uint32_t cap = 320;
+    if (n > cap) {
+        std::fprintf(stderr, "[upgrades] %u no total, enviando so os primeiros %u\n", n, cap);
+        std::memcpy(g_guest_mem + mgr + 0xa8, &cap, 4);
+    }
+    fn_005626d0_orig(c);
+    if (n > cap) std::memcpy(g_guest_mem + mgr + 0xa8, &n, 4);
+}
+const bool upgrades_capped_on = (override_fn_005626d0 = upgrades_capped, true);
+}  // namespace
+''')
+
+# fora do Android so entra a correcao acima: o resto (launcher, LAN, Bluetooth) e especifico do Android
+if not PLATFORM.startswith("android"):
+    print(f"patch.py: ok ({PLATFORM}, so a correcao do crash)")
+    sys.exit(0)
+
 MAIN = r'''// Front end Android (NativeActivity) - GdGohan Edition
 #include <EGL/egl.h>
 #include <EGL/eglext.h>
@@ -2574,38 +2616,6 @@ edit(_J, '        box.addView(noFace);\n', r'''        box.addView(noFace);
         box.setFocusableInTouchMode(true);
 ''')
 
-# ---- crash do multiplayer: "call at 0x004e0f94 returned to 0x0f4e0f98" ----
-# Network_SetAvailableUpgrades (0x005626d0 = arquivo 0x5526d0 + 0x10000) marca um bit por upgrade num buffer de
-# 40 bytes na pilha (320 bits, o tamanho enviado pela rede) sem conferir o limite. Com mais de 320 upgrades,
-# os bits passam do buffer e sujam o endereco de retorno. Limita a contagem a 320 so durante essa funcao.
-edit("tools/lift_overrides.txt", "# guest address   name                                    why\n",
-     "# guest address   name                                    why\n"
-     "0x005626d0        _Z28Network_SetAvailableUpgradesv          limita o bitmask a 320 upgrades (overrides.cpp)\n")
-_p = root / "runtime/overrides.cpp"
-if "upgrades_capped" not in _p.read_text():
-    _p.write_text(_p.read_text() + r'''
-extern "C" {
-void fn_005626d0_orig(CPUState* c);
-extern void (*override_fn_005626d0)(CPUState* c);
-}
-namespace {
-void upgrades_capped(CPUState* c) {
-    uint32_t p, mgr, n = 0;
-    std::memcpy(&p, g_guest_mem + 0x947448u, 4);  // GOT -> ponteiro global do gerenciador de upgrades
-    std::memcpy(&mgr, g_guest_mem + p, 4);
-    if (mgr) std::memcpy(&n, g_guest_mem + mgr + 0xa8, 4);
-    const uint32_t cap = 320;
-    if (n > cap) {
-        std::fprintf(stderr, "[upgrades] %u no total, enviando so os primeiros %u\n", n, cap);
-        std::memcpy(g_guest_mem + mgr + 0xa8, &cap, 4);
-    }
-    fn_005626d0_orig(c);
-    if (n > cap) std::memcpy(g_guest_mem + mgr + 0xa8, &n, 4);
-}
-const bool upgrades_capped_on = (override_fn_005626d0 = upgrades_capped, true);
-}  // namespace
-''')
-
 # ---- Bluetooth so com pareamento: o Java leva os datagramas por RFCOMM; o jogo ve os IPs 10.77.0.1/.2 ----
 # Quadro C++ <-> Java em 127.0.0.1:47800: ida [porta origem][porta destino][dados], volta [porta origem][dados]
 edit(_IO, "int host_fd(int guest) {", r'''constexpr uint16_t kBtPort = 47800;
@@ -2810,3 +2820,14 @@ edit(_J, '    File original() {', r'''    void btMenu(final File file, final But
     }
 
     File original() {''')
+
+# ---- x86_64: o libadrenotools (driver Vulkan importado) so existe em arm64 ----
+if PLATFORM == "android-x86_64":
+    edit(_M, '#include <adrenotools/driver.h>\n', '#if defined(__aarch64__)\n#include <adrenotools/driver.h>\n#endif\n')
+    _t = (root / _M).read_text()
+    _a = _t.index("void load_custom_driver(const std::string& internal) {\n")
+    _b = _t.index("\n}\n", _a)
+    _o = _t.index("{\n", _a) + 2
+    (root / _M).write_text(_t[:_o] + "#if defined(__aarch64__)\n" + _t[_o:_b] + "\n#else\n    (void)internal;\n#endif" + _t[_b:])
+    edit("CMakeLists.txt", "  add_subdirectory(${CMAKE_SOURCE_DIR}/libadrenotools adrenotools)\n", "")
+    edit("CMakeLists.txt", "PRIVATE runtime adrenotools android", "PRIVATE runtime android")
