@@ -2289,3 +2289,198 @@ _java('            b.compress(Bitmap.CompressFormat.PNG, 100, o);\n',
       '            b.compress(Bitmap.CompressFormat.PNG, 100, o);\n            writeRaw(b);\n')
 _java('v -> { avatar().delete(); showPhoto(); }', 'v -> { avatar().delete(); avatarRaw().delete(); showPhoto(); }')
 (root / _J).write_text(_s, encoding="utf-8")
+
+# ---- multiplayer LAN (teste): sockets UDP reais, IP da VPN e IP do amigo; so com o arquivo "lan" ----
+_IO = "runtime/guest_io.cpp"
+_LAN = r'''// LAN: so UDP/IPv4, e so quando SAART_LAN existe. Sem isso os sockets continuam desligados.
+#include <arpa/inet.h>
+#include <cerrno>
+#include <cstdlib>
+#include <fcntl.h>
+#include <net/if.h>
+#include <netinet/in.h>
+#include <sys/ioctl.h>
+#include <sys/socket.h>
+#include <unistd.h>
+#include <cstring>
+#include <mutex>
+#include <set>
+#include <string>
+#include <vector>
+
+namespace lan {
+struct Iface { std::string name; uint32_t ip, bcast; };
+inline bool on() { return std::getenv("SAART_LAN") != nullptr; }
+std::mutex mu;
+std::set<int> socks;  // descritores do host, entregues ao jogo somados a kBase
+constexpr int kBase = 0x40000000;
+int host_fd(int guest) {
+    std::lock_guard<std::mutex> lk(mu);
+    return socks.count(guest - kBase) ? guest - kBase : -1;
+}
+std::vector<Iface> ifaces() {
+    std::vector<Iface> out;
+    const int s = ::socket(AF_INET, SOCK_DGRAM, 0);
+    if (s < 0) return out;
+    ifreq list[32];
+    ifconf conf{};
+    conf.ifc_len = sizeof list;
+    conf.ifc_req = list;
+    if (::ioctl(s, SIOCGIFCONF, &conf) == 0)
+        for (int i = 0; i < conf.ifc_len / (int)sizeof(ifreq); i++) {
+            ifreq q = list[i];
+            const uint32_t ip = ((sockaddr_in*)&q.ifr_addr)->sin_addr.s_addr;
+            if (::ioctl(s, SIOCGIFFLAGS, &q) != 0 || !(q.ifr_flags & IFF_UP) || (q.ifr_flags & IFF_LOOPBACK)) continue;
+            if (::ioctl(s, SIOCGIFNETMASK, &q) != 0) continue;
+            const uint32_t mask = ((sockaddr_in*)&q.ifr_netmask)->sin_addr.s_addr;
+            out.push_back({list[i].ifr_name, ip, mask == 0xFFFFFFFFu ? 0u : (ip | ~mask)});
+        }
+    ::close(s);
+    return out;
+}
+// VPN (ZeroTier usa tun) antes do Wi-Fi/ponto de acesso, e estes antes da rede movel
+int rank(const std::string& n) {
+    if (n.rfind("tun", 0) == 0 || n.rfind("zt", 0) == 0) return 0;
+    if (n.rfind("wlan", 0) == 0 || n.rfind("ap", 0) == 0 || n.rfind("swlan", 0) == 0 || n.rfind("eth", 0) == 0) return 1;
+    return 2;
+}
+ssize_t send(int s, const void* data, size_t n, int flags, const sockaddr_in& to) {
+    if (to.sin_addr.s_addr != INADDR_BROADCAST)
+        return ::sendto(s, data, n, flags, (const sockaddr*)&to, sizeof to);
+    // 255.255.255.255 so sai por uma rede: repete no broadcast de cada uma e no IP do amigo
+    std::vector<uint32_t> targets{INADDR_BROADCAST};
+    for (const Iface& i : ifaces())
+        if (i.bcast) targets.push_back(i.bcast);
+    const char* peer = std::getenv("SAART_PEER");
+    in_addr a{};
+    if (peer && ::inet_pton(AF_INET, peer, &a) == 1) targets.push_back(a.s_addr);
+    bool sent = false;
+    for (uint32_t ip : targets) {
+        sockaddr_in t = to;
+        t.sin_addr.s_addr = ip;
+        sent |= ::sendto(s, data, n, flags, (const sockaddr*)&t, sizeof t) == (ssize_t)n;
+    }
+    return sent ? (ssize_t)n : -1;
+}
+}  // namespace lan
+
+extern "C" uint32_t saart_lan_ip() {
+    if (!lan::on()) return 0;
+    uint32_t ip = 0;
+    int best = 9;
+    for (const lan::Iface& i : lan::ifaces())
+        if (lan::rank(i.name) < best) best = lan::rank(i.name), ip = i.ip;
+    return ip;
+}
+
+'''
+_s = (root / _IO).read_text()
+_i = _s.index("#include \"lifted_rt.h\"\n") + len("#include \"lifted_rt.h\"\n")
+_s = _s[:_i] + _LAN + _s[_i:]
+
+def _stub(name, code):
+    global _s
+    head = "    F(%s) { " % name
+    assert _s.count(head) == 1, name
+    _s = _s.replace(head, "    F(%s) {\n        %s\n        " % (name, code))
+
+_stub("socket", r'''if (lan::on() && c->r[0] == AF_INET && (c->r[1] & 0xF) == SOCK_DGRAM) {
+            const int s = ::socket(AF_INET, SOCK_DGRAM, 0);
+            if (s < 0) { set_guest_errno(errno); c->r[0] = 0xFFFFFFFFu; return; }
+            std::lock_guard<std::mutex> lk(lan::mu);
+            lan::socks.insert(s);
+            c->r[0] = (uint32_t)(lan::kBase + s); return; }''')
+_stub("bind", r'''if (const int s = lan::host_fd((int)c->r[0]); s >= 0) {
+            sockaddr_in a{};
+            std::memcpy(&a, g_guest_mem + c->r[1], sizeof a);
+            const int one = 1;
+            ::setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+            const int r = ::bind(s, (const sockaddr*)&a, sizeof a);
+            if (r) set_guest_errno(errno);
+            c->r[0] = (uint32_t)r; return; }''')
+_stub("setsockopt", r'''if (const int s = lan::host_fd((int)c->r[0]); s >= 0) {
+            uint32_t len;
+            std::memcpy(&len, g_guest_mem + c->r[13], 4);
+            const int r = ::setsockopt(s, (int)c->r[1], (int)c->r[2], g_guest_mem + c->r[3], len);
+            if (r) set_guest_errno(errno);
+            c->r[0] = (uint32_t)r; return; }''')
+_stub("sendto", r'''if (const int s = lan::host_fd((int)c->r[0]); s >= 0) {
+            uint32_t at;
+            std::memcpy(&at, g_guest_mem + c->r[13], 4);
+            sockaddr_in a{};
+            std::memcpy(&a, g_guest_mem + at, sizeof a);
+            const ssize_t r = lan::send(s, g_guest_mem + c->r[1], c->r[2], (int)c->r[3], a);
+            if (r < 0) set_guest_errno(errno);
+            c->r[0] = (uint32_t)r; return; }''')
+_stub("recvfrom", r'''if (const int s = lan::host_fd((int)c->r[0]); s >= 0) {
+            uint32_t at, lenp;
+            std::memcpy(&at, g_guest_mem + c->r[13], 4);
+            std::memcpy(&lenp, g_guest_mem + c->r[13] + 4, 4);
+            sockaddr_in a{};
+            socklen_t al = sizeof a;
+            const ssize_t r = ::recvfrom(s, g_guest_mem + c->r[1], c->r[2], (int)c->r[3], (sockaddr*)&a, &al);
+            if (r < 0) set_guest_errno(errno);
+            else if (at && lenp) {
+                const uint32_t n = sizeof a;
+                std::memcpy(g_guest_mem + at, &a, sizeof a);
+                std::memcpy(g_guest_mem + lenp, &n, 4);
+            }
+            c->r[0] = (uint32_t)r; return; }''')
+_stub("fcntl", r'''if (const int s = lan::host_fd((int)c->r[0]); s >= 0) {
+            const int r = c->r[1] == F_SETFL ? ::fcntl(s, F_SETFL, (c->r[2] & 0x800) ? O_NONBLOCK : 0) : 0;
+            c->r[0] = (uint32_t)r; return; }''')
+_head = "    F(close) {\n"
+assert _s.count(_head) == 1
+_s = _s.replace(_head, _head + r'''        if (const int s = lan::host_fd((int)c->r[0]); s >= 0) {
+            std::lock_guard<std::mutex> lk(lan::mu);
+            lan::socks.erase(s);
+            ::close(s);
+            c->r[0] = 0; return;
+        }
+''')
+(root / _IO).write_text(_s)
+
+# o jogo pergunta o proprio IP ao Java (NetUtils.GetWifiIpAddress)
+edit(_JNI, '    if (n == "getOwnerName") return new_string("Player");\n',
+     '    if (n == "getOwnerName") return new_string("Player");\n    if (n == "GetWifiIpAddress") return saart_lan_ip();\n')
+_s = (root / _JNI).read_text()
+_s = _s.replace('#include "android.h"\n', '#include "android.h"\nextern "C" uint32_t saart_lan_ip();\n', 1)
+assert "extern \"C\" uint32_t saart_lan_ip();" in _s
+(root / _JNI).write_text(_s)
+
+edit(_M, '    A::set_text_rasterizer(rasterize);\n', r'''    A::set_text_rasterizer(rasterize);
+    if (access((base + "/lan").c_str(), F_OK) == 0) {
+        setenv("SAART_LAN", "1", 1);
+        char peer[64] = {0};
+        if (FILE* f = fopen((base + "/lanpeer.txt").c_str(), "r")) {
+            if (fscanf(f, "%63s", peer) == 1) setenv("SAART_PEER", peer, 1);
+            fclose(f);
+        }
+    }
+''')
+
+# permissao de rede e opcoes no launcher
+_MAN = "platform/android/AndroidManifest.xml"
+edit(_MAN, '    <uses-permission android:name="android.permission.VIBRATE"/>\n',
+     '    <uses-permission android:name="android.permission.VIBRATE"/>\n    <uses-permission android:name="android.permission.INTERNET"/>\n')
+edit(_J, '        box.addView(noFace);\n', r'''        box.addView(noFace);
+        toggle(box, t("Multiplayer LAN/VPN (teste)", "LAN/VPN multiplayer (test)"), "lan");
+        final android.widget.EditText peer = new android.widget.EditText(this);
+        peer.setSingleLine(true);
+        peer.setHint(t("IP do amigo na VPN (opcional)", "Friend's VPN IP (optional)"));
+        final File peerFile = new File(getExternalFilesDir(null), "lanpeer.txt");
+        try (java.io.BufferedReader r = new java.io.BufferedReader(new java.io.FileReader(peerFile))) {
+            peer.setText(r.readLine());
+        } catch (IOException e) { /* ainda nao salvo */ }
+        peer.addTextChangedListener(new android.text.TextWatcher() {
+            public void beforeTextChanged(CharSequence s, int a, int b, int c) { }
+            public void onTextChanged(CharSequence s, int a, int b, int c) { }
+            public void afterTextChanged(android.text.Editable s) {
+                try (java.io.FileWriter w = new java.io.FileWriter(peerFile)) {
+                    w.write(s.toString().trim());
+                } catch (IOException e) { /* sem armazenamento */ }
+            }
+        });
+        box.addView(peer);
+        box.setFocusableInTouchMode(true);  // o teclado nao abre sozinho
+''')
