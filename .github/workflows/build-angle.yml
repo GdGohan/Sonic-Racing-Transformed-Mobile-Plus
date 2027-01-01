@@ -248,9 +248,11 @@ jobs:
 
     env:
       # 0 = usar o Visual Studio instalado no runner (e não o toolchain
-      # hermético/CIPD do depot_tools). Mantido de propósito: é o caminho
-      # que o step abaixo compensa, alinhando o SDK à versão do runner.
+      # hermético/CIPD do depot_tools).
       DEPOT_TOOLS_WIN_TOOLCHAIN: 0
+      # Versão do SDK que o ANGLE (main) exige. Ver explicação no step
+      # "Instalar Windows SDK 10.0.28000" abaixo.
+      WINDOWS_SDK_VERSION: "10.0.28000.0"
       # REMOVIDO: GYP_MSVS_VERSION: 2022
       # O runner atual tem Visual Studio 2026 (18), não 2022. Essa variável
       # é legada do GYP e só servia para confundir o diagnóstico.
@@ -284,119 +286,96 @@ jobs:
           gclient sync --no-history
 
       # =======================================================================
-      # CORREÇÃO PRINCIPAL
+      # CORREÇÃO (v2): instalar o SDK 10.0.28000.0 no runner.
       #
-      # Causa do erro:
-      #   O ANGLE (main) pina SDK_VERSION = '10.0.28000.0' em
-      #   build/toolchain/win/setup_toolchain.py e build/vs_toolchain.py.
-      #   No `gn gen`, ele roda vcvarsall.bat <cpu> 10.0.28000.0, o que gera
-      #   um INCLUDE apontando para
-      #     C:\Program Files (x86)\Windows Kits\10\Include\10.0.28000.0\um
-      #   Mas a imagem windows-2025-vs2026 só instala o SDK 10.0.26100.0
-      #   (Microsoft.VisualStudio.Component.Windows11SDK.26100) — o 28000
-      #   simplesmente não existe no runner. Daí o erro:
-      #     Path "...\10.0.28000.0\um" ... does not exist.
+      # Por que a v1 (rebaixar o ANGLE pro 26100) quebrou na compilação:
+      #   O Chromium/ANGLE atual define NTDDI_VERSION=NTDDI_WIN11_BR em
+      #   build/config/win/BUILD.gn. Essa constante só existe no SDK
+      #   28000 (sdkddkver.h). Compilando contra o 26100, os headers
+      #   quebram:
+      #     fileapi.h(1081): error: unknown type name
+      #       'FILE_INFO_BY_HANDLE_CLASS'
+      #   (o enum fica atrás de `#if NTDDI_VERSION >= NTDDI_WIN11_BR`
+      #   em minwinbase.h, e o 26100 não conhece esse NTDDI.)
+      #   Ou seja: NÃO dá pra rebaixar. O ANGLE (main) exige o 28000
+      #   de verdade — tanto no SDK_VERSION pinado quanto no NTDDI.
       #
-      #   O step antigo só verificava se *algum* SDK existia (o 26100
-      #   passava), mas não conferia a versão que o ANGLE exige — por isso
-      #   ele passava e o `gn gen` quebrava logo depois.
-      #
-      # Correção: detectar o SDK mais novo realmente instalado e alinhar
-      # os dois arquivos do ANGLE (e o args.gn) a ele. O ANGLE compila sem
-      # problema contra o 26100 (foi o SDK usado por anos); o 28000 é só
-      # headers/libs mais novos, não uma dependência de API do ANGLE.
+      # Correção: manter o SDK_VERSION do ANGLE como está (28000) e
+      # instalar o SDK 28000 no runner, que por padrão só traz o 26100
+      # (Microsoft.VisualStudio.Component.Windows11SDK.26100).
+      #   - Via vs_installer.exe modify (mesmo método do projeto
+      #     mmozeiko/build-angle, que builda ANGLE no windows-2025).
+      #   - Fallback via winsdksetup.exe silencioso (workaround postado
+      #     na issue actions/runner-images#14198), caso o modify falhe.
       # =======================================================================
-      - name: Detectar Windows SDK e alinhar versão do ANGLE
-        working-directory: angle/src
+      - name: Instalar Windows SDK 10.0.28000
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
 
-          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $sdkVersion = $env:WINDOWS_SDK_VERSION
+          $sdkPath = "C:\Program Files (x86)\Windows Kits\10\Include\$sdkVersion"
 
-          if (!(Test-Path $vswhere)) {
-            throw "vswhere.exe não encontrado."
-          }
+          if (Test-Path "$sdkPath\um\windows.h") {
+            Write-Host "SDK $sdkVersion já está instalado: $sdkPath"
+          } else {
+            $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+            $vsInstaller = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vs_installer.exe"
 
-          $vs = & $vswhere -latest -products '*' `
-            -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 `
-            -property installationPath
+            $vs = $null
+            if (Test-Path $vswhere) {
+              $vs = & $vswhere -latest -products '*' `
+                -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 `
+                -property installationPath
+            }
 
-          if (!$vs) {
-            throw "Visual Studio com ferramentas C++ não encontrado."
-          }
+            $installed = $false
 
-          Write-Host "Visual Studio: $vs"
+            if ($vs -and (Test-Path $vsInstaller)) {
+              Write-Host "Visual Studio: $vs"
+              Write-Host "Adicionando Microsoft.VisualStudio.Component.Windows11SDK.28000 via vs_installer modify..."
 
-          $sdkPath = "C:\Program Files (x86)\Windows Kits\10\Include"
+              $proc = Start-Process -FilePath $vsInstaller -ArgumentList @(
+                "modify",
+                "--installPath", "`"$vs`"",
+                "--quiet", "--force", "--norestart",
+                "--add", "Microsoft.VisualStudio.Component.Windows11SDK.28000"
+              ) -PassThru -Wait
 
-          $sdks = Get-ChildItem $sdkPath -Directory |
-            Where-Object {
-              (Test-Path "$($_.FullName)\um\d3d11.h") -and
-              (Test-Path "$($_.FullName)\ucrt\stdio.h")
-            } |
-            Sort-Object Name -Descending
+              Write-Host "vs_installer exit code: $($proc.ExitCode)"
+              # 0 = ok. 3010 = ok, reboot pendente (ignorar no runner).
+              if ($proc.ExitCode -eq 0 -or $proc.ExitCode -eq 3010) {
+                $installed = Test-Path "$sdkPath\um\windows.h"
+              }
+            } else {
+              Write-Host "vs_installer/vswhere não encontrados — usando winsdksetup.exe."
+            }
 
-          if (!$sdks) {
-            throw "Windows SDK não encontrado ou incompleto em $sdkPath"
-          }
+            if (!$installed) {
+              Write-Host "Fallback: instalando via winsdksetup.exe (10.0.28000.2705)..."
+              $installerUrl = "https://download.microsoft.com/download/38ab8f6d-3676-4860-ae84-3361308b9d7f/KIT_BUNDLE_WINDOWSSDK_MEDIACREATION/winsdksetup.exe"
+              $installerPath = "$env:TEMP\winsdksetup.exe"
+              Invoke-WebRequest -Uri $installerUrl -OutFile $installerPath -ErrorAction Stop
 
-          $sdks | ForEach-Object {
-            Write-Host "Windows SDK disponível: $($_.Name)"
-          }
-
-          # A mais nova instalada é a que o ANGLE vai usar.
-          $sdkVersion = $sdks[0].Name
-          Write-Host "SDK selecionado: $sdkVersion"
-
-          # Publica para os steps seguintes (args.gn).
-          "WINDOWS_SDK_VERSION=$sdkVersion" |
-            Add-Content -Path $env:GITHUB_ENV
-
-          # Alinha o SDK_VERSION pinado no ANGLE à versão do runner.
-          # Cobre tanto angle/src/build/... quanto angle/build/...
-          $targets = @(
-            "build\toolchain\win\setup_toolchain.py",
-            "build\vs_toolchain.py",
-            "..\build\toolchain\win\setup_toolchain.py",
-            "..\build\vs_toolchain.py"
-          )
-
-          $patched = @()
-
-          foreach ($t in $targets) {
-            if (Test-Path $t) {
-              $resolved = (Resolve-Path $t).Path
-              if ($resolved -notin $patched) {
-                $content = Get-Content $resolved -Raw
-                $newContent = $content -replace `
-                  "SDK_VERSION\s*=\s*'[^']+'",
-                  "SDK_VERSION = '$sdkVersion'"
-
-                if ($newContent -ne $content) {
-                  Set-Content $resolved $newContent -Encoding ascii -NoNewline
-                  Write-Host "SDK_VERSION alinhado em: $resolved"
-                } else {
-                  Write-Host "SDK_VERSION já alinhado (ou não encontrado) em: $resolved"
-                }
-
-                $patched += $resolved
+              $features = "/features OptionId.DesktopCPPx64 OptionId.DesktopCPPx86 OptionId.DesktopCPPArm64 OptionId.WindowsDesktopDebuggers OptionId.UWPCPP OptionId.SigningTools /q /norestart /ceip off"
+              $proc2 = Start-Process -FilePath $installerPath -ArgumentList $features -PassThru -Wait
+              Write-Host "winsdksetup exit code: $($proc2.ExitCode)"
+              if ($proc2.ExitCode -ne 0 -and $proc2.ExitCode -ne 3010) {
+                throw "winsdksetup.exe falhou com código $($proc2.ExitCode)"
               }
             }
           }
 
-          if ($patched.Count -eq 0) {
-            throw "setup_toolchain.py / vs_toolchain.py do ANGLE não encontrados para alinhar o SDK."
+          if (!(Test-Path "$sdkPath\um\windows.h")) {
+            throw "SDK $sdkVersion continua não encontrado em $sdkPath após a instalação."
           }
 
-          # Verificação final: a pasta que o vcvarsall vai colocar no
-          # INCLUDE precisa existir.
-          $required = "$sdkPath\$sdkVersion\um"
-          if (!(Test-Path $required)) {
-            throw "Pasta obrigatória não existe: $required"
-          }
+          Write-Host "OK: SDK $sdkVersion presente em $sdkPath"
 
-          Write-Host "OK: $required existe. O gn gen deve passar."
+          $sdkRoot = "C:\Program Files (x86)\Windows Kits\10\Include"
+          Get-ChildItem $sdkRoot -Directory | ForEach-Object {
+            Write-Host "Windows SDK disponível: $($_.Name)"
+          }
 
       - name: Gerar configuração GN
         working-directory: angle/src
@@ -418,8 +397,10 @@ jobs:
           treat_warnings_as_errors = false
           '@ | Set-Content out\win\args.gn -Encoding ascii
 
-          # CORREÇÃO: declara explicitamente o SDK detectado no step
-          # anterior, em vez de deixar o GN usar o default pinado (28000).
+          # CORREÇÃO: declara explicitamente o SDK 28000 (o mesmo que o
+          # ANGLE já pina em SDK_VERSION). Sem isso o GN usaria o default
+          # dele — que hoje é o próprio 28000, mas explicitar protege
+          # contra mudança futura do default.
           Add-Content out\win\args.gn `
             "windows_sdk_version = `"$env:WINDOWS_SDK_VERSION`""
 
