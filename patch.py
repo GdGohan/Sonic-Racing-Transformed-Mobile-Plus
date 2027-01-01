@@ -3244,6 +3244,19 @@ std::shared_ptr<ObbView> ObbView::open(const std::string& obb_path, const std::s
             else ++it;
         }
     }
+    // um _EN.stz de mod tambem vence o texto traduzido do SASRT+/OBB (se o mod nao trouxer a traducao)
+    const char* lang_env = std::getenv("SAART_GAME_LANGUAGE");
+    const std::string lang = lang_env ? lang_env : "";
+    const size_t top = m->layers.size() - 1;
+    if (!lang.empty() && lang != "EN" && top != addon_layer) {
+        const std::string sfx = lang == "PT" ? "PO" : lang;
+        for (auto& e : m->layers[top]->entries) {
+            const std::string& en = e.first;
+            if (en.size() < 7 || en.compare(en.size() - 7, 7, "_EN.stz") != 0) continue;
+            auto w = winner.find(en.substr(0, en.size() - 7) + "_" + sfx + ".stz");
+            if (w != winner.end() && w->second != top) winner.erase(w);
+        }
+    }
     size_t count = 0, added = 0;
     for (size_t i = 0; i < m->layers.size(); ++i) {
         Zip& z = *m->layers[i];
@@ -3276,38 +3289,22 @@ std::shared_ptr<ObbView> ObbView::open(const std::string& obb_path, const std::s
     };
     if (supported.count(language)) {
         const std::string suffix = language == "PT" ? "PO" : language;
-        if (addon_layer != (size_t)-1) {
-            // Fallback estrito: duplicar o registro _EN.stz que esta dentro do SASRT+.
-            Zip& source = *m->layers[addon_layer];
-            for (const auto& e : source.entries) {
-                const std::string& en = e.first;
-                if (en.size() < 7 || en.compare(en.size() - 7, 7, "_EN.stz") != 0) continue;
-                const std::string local = en.substr(0, en.size() - 7) + "_" + suffix + ".stz";
-                if (winner.count(local)) continue;
-                const size_t n = source.record_size(e.second), at = m->tail.size();
-                m->tail.insert(m->tail.end(), source.cd.begin() + (long)e.second,
-                               source.cd.begin() + (long)(e.second + n));
+        // o _EN.stz da camada que venceu (mod antes do SASRT+); com SASRT+, nunca o do OBB
+        for (const auto& w : winner) {
+            const std::string& en = w.first;
+            if (en.size() < 7 || en.compare(en.size() - 7, 7, "_EN.stz") != 0) continue;
+            if (w.second == 0 && addon_layer != (size_t)-1) continue;
+            const std::string local = en.substr(0, en.size() - 7) + "_" + suffix + ".stz";
+            if (winner.count(local)) continue;
+            Zip& z = *m->layers[w.second];
+            for (auto& e : z.entries) {
+                if (e.first != en) continue;
+                const size_t n = z.record_size(e.second), at = m->tail.size();
+                m->tail.insert(m->tail.end(), z.cd.begin() + (long)e.second, z.cd.begin() + (long)(e.second + n));
                 std::memcpy(&m->tail[at + 46], local.data(), local.size());
-                put32(&m->tail[at + 42], (uint32_t)(u32(&m->tail[at + 42]) + m->base[addon_layer]));
+                put32(&m->tail[at + 42], (uint32_t)(u32(&m->tail[at + 42]) + m->base[w.second]));
                 ++aliases;
-            }
-        } else {
-            // Sem SASRT+, manter o fallback historico baseado no OBB/mods.
-            for (const auto& w : winner) {
-                const std::string& en = w.first;
-                if (en.size() < 7 || en.compare(en.size() - 7, 7, "_EN.stz") != 0) continue;
-                const std::string local = en.substr(0, en.size() - 7) + "_" + suffix + ".stz";
-                if (winner.count(local)) continue;
-                Zip& z = *m->layers[w.second];
-                for (auto& e : z.entries) {
-                    if (e.first != en) continue;
-                    const size_t n = z.record_size(e.second), at = m->tail.size();
-                    m->tail.insert(m->tail.end(), z.cd.begin() + (long)e.second, z.cd.begin() + (long)(e.second + n));
-                    std::memcpy(&m->tail[at + 46], local.data(), local.size());
-                    put32(&m->tail[at + 42], (uint32_t)(u32(&m->tail[at + 42]) + m->base[w.second]));
-                    ++aliases;
-                    break;
-                }
+                break;
             }
         }
         if (aliases) host_log("[obb] language fallback: " + std::to_string(aliases) + " " + language + " STZ mapped to English\n");
