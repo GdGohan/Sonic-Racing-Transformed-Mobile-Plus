@@ -151,6 +151,9 @@ inline int recvfrom(SOCKET s, void* p, size_t n, int flags, sockaddr* from, int*
 }
 ''', "utf-8")
 
+# ---- SASRT+: mesma juncao do Android (textos em ingles do SASRT+ valem em qualquer idioma) ----
+(win / "runtime/obb_overlay.cpp").write_text(read(android / "runtime/obb_overlay.cpp"), "utf-8")
+
 # ---- lado Java (nome, IP, foto) e sala ----
 (win / "runtime/android/jni.cpp").write_text(read(android / "runtime/android/jni.cpp"), "utf-8")
 

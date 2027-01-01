@@ -131,6 +131,7 @@ if PLATFORM == "windows":
             std::fclose(f);
         }
         if (fullscreen) _putenv_s("SASRT_FULLSCREEN", "1");
+        if (fs::exists("showfps")) guest::host_config().show_fps = true;
         static const char* langs[][3] = {{"CH","zh","CN"},{"RU","ru","RU"},{"PT","pt","BR"},{"SP","es","ES"},{"EN","en","US"},
             {"JP","ja","JP"},{"FR","fr","FR"},{"GE","de","DE"},{"IT","it","IT"},{"KO","ko","KR"}};
         std::string code = language;
@@ -141,6 +142,7 @@ if PLATFORM == "windows":
         }
         for (auto& l : langs)
             if (code == l[0]) { _putenv_s("SAART_LANGUAGE", l[1]); _putenv_s("SAART_COUNTRY", l[2]); }
+        _putenv_s("SAART_GAME_LANGUAGE", code.c_str());  // textos do SASRT+ (so em ingles) por cima da traducao do OBB
         if (plus && fs::exists("original/SAARTplus.zip")) guest::host_config().addon_file = "original/SAARTplus.zip";
         if (plus) {
             // addon sem nome fixo: usa o SAARTplus.zip se existir; senao pede no explorador.
@@ -197,7 +199,7 @@ if PLATFORM == "windows":
         (root / _N).write_text(_s.replace("#include <cstring>\n", "#include <cstring>\n#include <cstdlib>\n", 1))
 
     # launcher (PowerShell, ja vem no Windows)
-    write("platform/desktop/launcher/Jogar SASRT.bat",
+    write("platform/desktop/launcher/Launch SASRTMP.bat",
           '@echo off\r\nstart "" powershell -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "%~dp0Launcher.ps1"\r\n')
     write("platform/desktop/launcher/Launcher.ps1", r'''Add-Type -AssemblyName System.Windows.Forms, System.Drawing
 $dir = $PSScriptRoot
@@ -220,7 +222,45 @@ Label 'Resolucao' 50
 $res = Combo 50 @('1280x720', '1600x900', '1920x1080', '2560x1440') "$($cfg.width)x$($cfg.height)"
 $full = New-Object Windows.Forms.CheckBox -Property @{ Text = 'Tela cheia'; Location = '110,85'; Width = 190; Checked = ($cfg.fullscreen -eq '1') }
 $plus = New-Object Windows.Forms.CheckBox -Property @{ Text = 'Usar SASRT+'; Location = '110,110'; Width = 190; Checked = ($cfg.sasrtplus -eq '1') }
+function Check($text, $y, $file) {
+    $c = New-Object Windows.Forms.CheckBox -Property @{ Text = $text; Location = "110,$y"; Width = 200; Checked = (Test-Path (Join-Path $dir $file)); Tag = $file }
+    $form.Controls.Add($c); $c
+}
+$opts = @((Check 'Mostrar FPS' 430 'showfps'), (Check 'Liberar tudo' 455 'saves\cheat_unlock'), (Check '99999 estrelas/moedas' 480 'saves\cheat_99999'))
+$binds = @(@('cima','Cima',38), @('baixo','Baixo',40), @('esquerda','Esquerda',37), @('direita','Direita',39), @('acelerar','Acelerar',87), @('frear','Frear',83),
+    @('a','Botao A',90), @('b','Botao B',88), @('x','Botao X',67), @('y','Botao Y',86), @('l1','L1',81), @('r1','R1',69), @('start','Start',13), @('select','Select',9), @('voltar','Voltar',27))
+function Show-Keys {
+    $file = Join-Path $dir 'keys.ini'
+    $saved = @{}
+    if (Test-Path $file) { Get-Content $file | ForEach-Object { $k, $v = $_ -split '=', 2; if ($v) { $saved[$k] = [int]$v } } }
+    $f = New-Object Windows.Forms.Form -Property @{ Text = 'Teclado (clique no campo e aperte a tecla)'; ClientSize = '320,480'; StartPosition = 'CenterParent'; AutoScroll = $true }
+    $boxes = @(); $y = 10
+    foreach ($b in $binds) {
+        $f.Controls.Add((New-Object Windows.Forms.Label -Property @{ Text = $b[1]; Location = "15,$($y + 3)"; Width = 100 }))
+        $vk = if ($saved.ContainsKey($b[0])) { $saved[$b[0]] } else { $b[2] }
+        $t = New-Object Windows.Forms.TextBox -Property @{ Location = "120,$y"; Width = 170; ReadOnly = $true; Tag = $vk; Text = ([Windows.Forms.Keys]$vk).ToString() }
+        $t.Add_PreviewKeyDown({ $_.IsInputKey = $true })
+        $t.Add_KeyDown({ $this.Tag = $_.KeyValue; $this.Text = $_.KeyCode.ToString(); $_.SuppressKeyPress = $true })
+        $f.Controls.Add($t); $boxes += $t; $y += 28
+    }
+    $ok = New-Object Windows.Forms.Button -Property @{ Text = 'Salvar'; Location = "15,$($y + 10)"; Width = 130 }
+    $ok.Add_Click({ Set-Content $file @(for ($i = 0; $i -lt $binds.Count; $i++) { "$($binds[$i][0])=$($boxes[$i].Tag)" }); $f.Close() })
+    $def = New-Object Windows.Forms.Button -Property @{ Text = 'Padrao'; Location = "160,$($y + 10)"; Width = 130 }
+    $def.Add_Click({ Remove-Item $file -ErrorAction SilentlyContinue; $f.Close() })
+    $f.Controls.Add($ok); $f.Controls.Add($def)
+    [void]$f.ShowDialog()
+}
+$kb = New-Object Windows.Forms.Button -Property @{ Text = 'Teclado...'; Location = '110,510'; Size = '190,30' }
+$kb.Add_Click({ Show-Keys })
+$form.Controls.Add($kb)
 $play = New-Object Windows.Forms.Button -Property @{ Text = 'Jogar'; Location = '110,150'; Size = '190,40' }
+$play.Add_Click({
+    [void](New-Item -ItemType Directory -Force -Path (Join-Path $dir 'saves'))
+    foreach ($o in $opts) {
+        $p = Join-Path $dir $o.Tag
+        if ($o.Checked) { [void](New-Item -ItemType File -Force -Path $p) } else { Remove-Item $p -ErrorAction SilentlyContinue }
+    }
+})
 $play.Add_Click({
     $w, $h = $res.SelectedItem -split 'x'
     Set-Content $ini @("width=$w", "height=$h", "fullscreen=$([int]$full.Checked)", "language=$($lang.SelectedItem)", "sasrtplus=$([int]$plus.Checked)")
@@ -229,8 +269,68 @@ $play.Add_Click({
 })
 $form.Controls.AddRange(@($full, $plus, $play))
 $form.AcceptButton = $play
+$form.ClientSize = '320,555'
+$form.AutoScroll = $true
 [void]$form.ShowDialog()
 ''')
+    # teclado como gamepad, configuravel pelo launcher (keys.ini: acao=codigo da tecla)
+    edit(_DW, "int keycode_for_vk(WPARAM vk) {\n    switch (vk) {", r"""struct Bind { const char* name; int key; WPARAM vk; };
+Bind g_binds[] = {
+    {"cima", kDpadUp, VK_UP}, {"baixo", kDpadDown, VK_DOWN}, {"esquerda", kDpadLeft, VK_LEFT}, {"direita", kDpadRight, VK_RIGHT},
+    {"a", kButtonA, 'Z'}, {"b", kButtonB, 'X'}, {"x", kButtonX, 'C'}, {"y", kButtonY, 'V'}, {"l1", kButtonL1, 'Q'}, {"r1", kButtonR1, 'E'},
+    {"start", kButtonStart, VK_RETURN}, {"select", kButtonSelect, VK_TAB}, {"voltar", kKeyBack, VK_ESCAPE},
+    {"acelerar", 0, 'W'}, {"frear", 0, 'S'},
+};
+void load_binds() {
+    static bool done = false;
+    if (done) return;
+    done = true;
+    FILE* f = std::fopen("keys.ini", "r");
+    if (!f) return;
+    char line[64], name[32];
+    unsigned vk = 0;
+    while (std::fgets(line, sizeof line, f))
+        if (std::sscanf(line, "%31[^=]=%u", name, &vk) == 2)
+            for (Bind& b : g_binds)
+                if (std::string(name) == b.name) b.vk = vk;
+    std::fclose(f);
+}
+WPARAM vk_of(const char* name) {
+    load_binds();
+    for (const Bind& b : g_binds)
+        if (std::string(name) == b.name) return b.vk;
+    return 0;
+}
+bool is_bound(WPARAM vk) {
+    load_binds();
+    for (const Bind& b : g_binds)
+        if (b.vk == vk) return true;
+    return false;
+}
+
+int keycode_for_vk(WPARAM vk) {
+    if (is_bound(vk)) {
+        for (const Bind& b : g_binds)
+            if (b.vk == vk) return b.key;
+    }
+    switch (vk) {  // atalhos extras""")
+    _p = root / _DW
+    _s = _p.read_text()
+    _a, _b = _s.index("    switch (vk) {  // atalhos extras"), _s.index("// Combined gamepad state")
+    _s = _s[:_a] + "    switch (vk) {  // atalhos extras\n    case VK_SPACE: return kButtonA;\n    case VK_BACK: return kKeyBack;\n    }\n    return 0;\n}\n\n" + _s[_b:]
+    _p.write_text(_s)
+    edit(_DW, """    g_kbd.axes[kAxisX] = (held(VK_RIGHT, 'D') ? 1.0f : 0.0f) - (held(VK_LEFT, 'A') ? 1.0f : 0.0f);
+    g_kbd.axes[kAxisY] = (held(VK_DOWN, 0) ? 1.0f : 0.0f) - (held(VK_UP, 0) ? 1.0f : 0.0f);
+    g_kbd.axes[kAxisRTrigger] = held('W', 0) ? 1.0f : 0.0f;
+    g_kbd.axes[kAxisLTrigger] = held('S', 0) ? 1.0f : 0.0f;
+""", """    const WPARAM alt_r = is_bound('D') ? 0 : 'D', alt_l = is_bound('A') ? 0 : 'A';
+    g_kbd.axes[kAxisX] = (held(vk_of("direita"), alt_r) ? 1.0f : 0.0f) - (held(vk_of("esquerda"), alt_l) ? 1.0f : 0.0f);
+    g_kbd.axes[kAxisY] = (held(vk_of("baixo"), 0) ? 1.0f : 0.0f) - (held(vk_of("cima"), 0) ? 1.0f : 0.0f);
+    g_kbd.axes[kAxisRTrigger] = held(vk_of("acelerar"), 0) ? 1.0f : 0.0f;
+    g_kbd.axes[kAxisLTrigger] = held(vk_of("frear"), 0) ? 1.0f : 0.0f;
+""")
+    edit(_DW, "        bool axis_key = w == 'A' || w == 'D' || w == 'W' || w == 'S';\n",
+         "        bool axis_key = w == 'A' || w == 'D' || is_bound(w);\n")
     print("patch.py: Windows (launcher, tela cheia e idioma) ok")
 
 # Windows com llvm-mingw (traz o pthread): o que o MSVC incluia sozinho
@@ -344,6 +444,110 @@ edit("runtime/gles_host.cpp", "        log_link_failure(c->r[0]);\n        warm_
         }
         log_link_failure(c->r[0]);
         warm_program_linked(c->r[0]);""")
+
+# ==== vale para todas as plataformas (antes so no Android) ====
+# ---- 99999 estrelas/moedas e liberar tudo (aplicado quando o save carrega) ----
+MT = "runtime/mobile_tour.cpp"
+write("tools/cheat_syms.py", r'''import sys
+from elftools.elf.elffile import ELFFile
+
+with open(sys.argv[1], "rb") as f:
+    syms = [(s.name, s["st_value"]) for s in ELFFile(f).get_section_by_name(".dynsym").iter_symbols() if s["st_value"]]
+out = []
+for tag, want in (("STARS", "GetStarsAvailable"), ("RINGS", "GetRingsAvailable")):
+    found = [x for x in syms if want in x[0]]
+    if len(found) != 1:
+        print("candidatos:", [n for n, _ in syms if ("Star" in n or "Ring" in n) and ("Profile" in n or "Progress" in n)])
+        sys.exit(f"cheat_syms: {want}: {len(found)} simbolos")
+    name, addr = found[0]
+    print(name, hex(addr))
+    out.append(f"constexpr uint32_t kGet{tag} = {hex((addr & ~1) + 0x10000)};")
+    out.append(f"constexpr uint32_t kThis{tag} = {'0x654' if 'OtherProgress' in name else '0'};")
+open("runtime/cheat_syms.h", "w").write("#pragma once\n#include <cstdint>\n" + "\n".join(out) + "\n")
+''')
+edit(MT, '#include "host_config.h"', '#include <unistd.h>\n#include "cheat_syms.h"\n#include "host_config.h"')
+edit(MT, "void profile_load(CPUState* c) {", r'''bool cheat_on(const char* name) { return access((host_config().run_dir + "/" + name).c_str(), F_OK) == 0; }
+// leva o valor que o jogo mostra ate 99999: mede o efeito do campo no getter do proprio jogo (nao assume o formato)
+void set_currency(CPUState* c, uint32_t getter, uint32_t self, uint32_t field, const char* what) {
+    constexpr int32_t kWant = 99999, kStep = 2000;
+    const uint32_t raw = ld32(field);
+    const int32_t v0 = (int32_t)guest_invoke(c, getter, {self});
+    st32(field, raw + kStep);
+    const int32_t v1 = (int32_t)guest_invoke(c, getter, {self});
+    if (v1 == v0) {
+        st32(field, raw);
+        host_log(std::string("[cheat] ") + what + ": campo nao afeta o valor, nada mudado\n");
+        return;
+    }
+    st32(field, raw + (uint32_t)(int32_t)((int64_t)(kWant - v0) * kStep / (v1 - v0)));
+    host_log(std::string("[cheat] ") + what + " = " + std::to_string((int32_t)guest_invoke(c, getter, {self})) + "\n");
+}
+void apply_cheats(CPUState* c) {
+    const uint32_t prof = ld32(kProfile);
+    if (prof && cheat_on("cheat_99999")) {
+        set_currency(c, kGetSTARS, prof + kThisSTARS, prof + 0x654, "estrelas");
+        set_currency(c, kGetRINGS, prof + kThisRINGS, prof + 0x670, "moedas");
+    }
+    if (!cheat_on("cheat_unlock")) return;
+    static const char* const kRacers[] = {"tails", "knuckles", "amy", "aiai", "meemee", "beat", "bdjoe", "ulala", "alexkidd", "segabot",
+        "rou", "cre", "jet", "wav", "sto", "vec", "sil", "bla", "esp", "gum", "dragon", "pudding", "amigo", "nights", "reala",
+        "joemusashi", "vyse", "gilius", "wreckitralph", "shadow", "metalsonic", "eggman"};
+    for (const char* n : kRacers) {
+        const uint32_t h = sumohash(n), eco = guest_invoke(c, 0x00492c2c, {h});  // GetCharactersEconomyInfo
+        if (eco && ld32(eco + 4) == h) st8(eco + 9, 1), st8(eco + 0xc, 0);
+    }
+    for (uint32_t i = 0, n = ld32(kNumGPs); i < n && i < 10; ++i)
+        if (const uint32_t gp = ld32(kGPs + 4 * i)) st8(gp + 8, 1);
+    for (uint32_t i = 0, n = ld32(kNumEvents); i < n && i < kMaxEvents; ++i)
+        if (const uint32_t e = ld32(kEvents + 4 * i)) st8(e + 0x11c, 1);
+    for (const std::vector<uint32_t>* set : {&g_console.chapters, &g_mobile.chapters})
+        for (uint32_t ch : *set)
+            if (ch) st8(ch + 9, 1), st8(ch + 0xa, 1);
+    host_log("[cheat] tudo liberado\n");
+}
+void profile_load(CPUState* c) {''')
+edit(MT, "    set_rings_request(c);\n", "    set_rings_request(c);\n    apply_cheats(c);\n")
+edit(MT, "if (kTestUnlocked) return true;", 'if (kTestUnlocked || cheat_on("cheat_unlock")) return true;')
+# ---- sem SASRT+: a bolha do menu continua sendo o Daily Challenge do jogo, nao o Mobile Tour ----
+edit("runtime/overrides.cpp", "    for (uint32_t h : kDailyHidden) hide_scene_object(",
+     "    if (host_config().addon_file.empty()) return;\n    for (uint32_t h : kDailyHidden) hide_scene_object(")
+edit("runtime/overrides.cpp", "    if (c->r[1] == kDailyArea) {",
+     "    if (c->r[1] == kDailyArea && !host_config().addon_file.empty()) {")
+
+# ---- com o LAN ligado, o balao volta a ser o Multiplayer original (o port o trocava por Corrida Rapida) ----
+_QR = "runtime/quick_race.cpp"
+edit(_QR, 'void quick_race_tap(CPUState* c) {\n    if (c->r[1] != kBubbleArea) return fn_004c03c8_orig(c);\n', r'''void quick_race_tap(CPUState* c) {
+    if (c->r[1] != kBubbleArea) return fn_004c03c8_orig(c);
+    if (std::getenv("SAART_LAN")) {  // multiplayer original, sem a trava de desbloqueio
+        g_in_tap = true;
+        fn_004c03c8_orig(c);
+        g_in_tap = false;
+        return;
+    }
+''')
+edit(_QR, 'void quick_race_menu(CPUState* c, uint32_t menu) {\n',
+     'void quick_race_menu(CPUState* c, uint32_t menu) {\n    if (std::getenv("SAART_LAN")) return;  // rotulo e icone originais\n')
+# fora do toque a trava tambem sai, para o balao nao aparecer bloqueado
+edit(_QR, '    if (!g_in_tap) return fn_004c0398_orig(c);\n',
+     '    if (!g_in_tap && !std::getenv("SAART_LAN")) return fn_004c0398_orig(c);\n')
+
+# ---- multiplayer com SASRT+: o Finish do menu ainda desviava o balao para a Corrida Rapida ----
+# Liberar o toque e o rotulo nao bastava: com corridas ja concluidas no save (o caso do SASRT+), main_finish
+# escolhia um evento do World Tour e largava direto.
+edit(_QR, '    const std::vector<uint32_t> races = finished_races(), racers = owned_racers(c);\n',
+     '    if (std::getenv("SAART_LAN")) return fn_004c3d80_orig(c);  // multiplayer original\n'
+     '    const std::vector<uint32_t> races = finished_races(), racers = owned_racers(c);\n')
+
+# ---- rotulo "Corrida Rapida": o menu refeito voltava a mostrar "Multiplayer" ----
+# O rotulo so era trocado quando o numero do estado mudava (e so no PreUpdate). Agora e reaplicado sempre.
+edit(_QR, '    const uint32_t state = ld32(menu + 8);\n    if (state == g_label_state) return;\n    g_label_state = state;\n',
+     '    (void)menu;  // reaplica sempre: o menu refeito volta a "Multiplayer"\n')
+edit(_QR, '    guest_invoke(c, kSetTexture, {sm, kIconObject, sumohash("saartplus_quick_race_flag")});\n',
+     '    if (!host_config().addon_file.empty())  // a bandeira so existe no SASRT+\n'
+     '        guest_invoke(c, kSetTexture, {sm, kIconObject, sumohash("saartplus_quick_race_flag")});\n')
+edit(_QR, '#include "gl_bridge.h"\n', '#include "gl_bridge.h"\n#include "host_config.h"\n')
+edit("runtime/overrides.cpp", "    invite_slot(c);\n    autorace_main_menu(c, self);  // (the interactive",
+     "    invite_slot(c);\n    quick_race_menu(c, self);\n    autorace_main_menu(c, self);  // (the interactive")
 
 # fora do Android so entra a correcao acima: o resto (launcher, LAN, Bluetooth) e especifico do Android
 if not PLATFORM.startswith("android"):
@@ -1578,68 +1782,6 @@ edit("runtime/gles_host.cpp", "            if (!sp.empty()) {\n                s
 edit("runtime/gles_host.cpp", "std::string pr = patch_paint_reflect_fs(patched.empty() ? src : patched);",
      "std::string pr = host_config().port_shaders ? patch_paint_reflect_fs(patched.empty() ? src : patched) : std::string();")
 
-# ---- 99999 estrelas/moedas e liberar tudo (aplicado quando o save carrega) ----
-MT = "runtime/mobile_tour.cpp"
-write("tools/cheat_syms.py", r'''import sys
-from elftools.elf.elffile import ELFFile
-
-with open(sys.argv[1], "rb") as f:
-    syms = [(s.name, s["st_value"]) for s in ELFFile(f).get_section_by_name(".dynsym").iter_symbols() if s["st_value"]]
-out = []
-for tag, want in (("STARS", "GetStarsAvailable"), ("RINGS", "GetRingsAvailable")):
-    found = [x for x in syms if want in x[0]]
-    if len(found) != 1:
-        print("candidatos:", [n for n, _ in syms if ("Star" in n or "Ring" in n) and ("Profile" in n or "Progress" in n)])
-        sys.exit(f"cheat_syms: {want}: {len(found)} simbolos")
-    name, addr = found[0]
-    print(name, hex(addr))
-    out.append(f"constexpr uint32_t kGet{tag} = {hex((addr & ~1) + 0x10000)};")
-    out.append(f"constexpr uint32_t kThis{tag} = {'0x654' if 'OtherProgress' in name else '0'};")
-open("runtime/cheat_syms.h", "w").write("#pragma once\n#include <cstdint>\n" + "\n".join(out) + "\n")
-''')
-edit(MT, '#include "host_config.h"', '#include <unistd.h>\n#include "cheat_syms.h"\n#include "host_config.h"')
-edit(MT, "void profile_load(CPUState* c) {", r'''bool cheat_on(const char* name) { return access((host_config().run_dir + "/" + name).c_str(), F_OK) == 0; }
-// leva o valor que o jogo mostra ate 99999: mede o efeito do campo no getter do proprio jogo (nao assume o formato)
-void set_currency(CPUState* c, uint32_t getter, uint32_t self, uint32_t field, const char* what) {
-    constexpr int32_t kWant = 99999, kStep = 2000;
-    const uint32_t raw = ld32(field);
-    const int32_t v0 = (int32_t)guest_invoke(c, getter, {self});
-    st32(field, raw + kStep);
-    const int32_t v1 = (int32_t)guest_invoke(c, getter, {self});
-    if (v1 == v0) {
-        st32(field, raw);
-        host_log(std::string("[cheat] ") + what + ": campo nao afeta o valor, nada mudado\n");
-        return;
-    }
-    st32(field, raw + (uint32_t)(int32_t)((int64_t)(kWant - v0) * kStep / (v1 - v0)));
-    host_log(std::string("[cheat] ") + what + " = " + std::to_string((int32_t)guest_invoke(c, getter, {self})) + "\n");
-}
-void apply_cheats(CPUState* c) {
-    const uint32_t prof = ld32(kProfile);
-    if (prof && cheat_on("cheat_99999")) {
-        set_currency(c, kGetSTARS, prof + kThisSTARS, prof + 0x654, "estrelas");
-        set_currency(c, kGetRINGS, prof + kThisRINGS, prof + 0x670, "moedas");
-    }
-    if (!cheat_on("cheat_unlock")) return;
-    static const char* const kRacers[] = {"tails", "knuckles", "amy", "aiai", "meemee", "beat", "bdjoe", "ulala", "alexkidd", "segabot",
-        "rou", "cre", "jet", "wav", "sto", "vec", "sil", "bla", "esp", "gum", "dragon", "pudding", "amigo", "nights", "reala",
-        "joemusashi", "vyse", "gilius", "wreckitralph", "shadow", "metalsonic", "eggman"};
-    for (const char* n : kRacers) {
-        const uint32_t h = sumohash(n), eco = guest_invoke(c, 0x00492c2c, {h});  // GetCharactersEconomyInfo
-        if (eco && ld32(eco + 4) == h) st8(eco + 9, 1), st8(eco + 0xc, 0);
-    }
-    for (uint32_t i = 0, n = ld32(kNumGPs); i < n && i < 10; ++i)
-        if (const uint32_t gp = ld32(kGPs + 4 * i)) st8(gp + 8, 1);
-    for (uint32_t i = 0, n = ld32(kNumEvents); i < n && i < kMaxEvents; ++i)
-        if (const uint32_t e = ld32(kEvents + 4 * i)) st8(e + 0x11c, 1);
-    for (const std::vector<uint32_t>* set : {&g_console.chapters, &g_mobile.chapters})
-        for (uint32_t ch : *set)
-            if (ch) st8(ch + 9, 1), st8(ch + 0xa, 1);
-    host_log("[cheat] tudo liberado\n");
-}
-void profile_load(CPUState* c) {''')
-edit(MT, "    set_rings_request(c);\n", "    set_rings_request(c);\n    apply_cheats(c);\n")
-edit(MT, "if (kTestUnlocked) return true;", 'if (kTestUnlocked || cheat_on("cheat_unlock")) return true;')
 write("platform/android/android_main.cpp", MAIN)
 write("platform/android/AndroidManifest.xml", MANIFEST)
 write("platform/android/java/gg/gdgohan/saart/LauncherActivity.java", JAVA)
@@ -1762,12 +1904,6 @@ edit("runtime/overrides.cpp", "        uint32_t n = std::min(ld32(c->r[0] + kMen
 # ---- sem SASRT+: bloqueado mantem o retrato normal (a silhueta preta so existe no SASRT+) ----
 edit("runtime/overrides.cpp", "if (img != ld32(eco + kEconImage) || !lk)\n",
      "if (img != ld32(eco + kEconImage) || !lk || host_config().addon_file.empty())\n")
-
-# ---- sem SASRT+: a bolha do menu continua sendo o Daily Challenge do jogo, nao o Mobile Tour ----
-edit("runtime/overrides.cpp", "    for (uint32_t h : kDailyHidden) hide_scene_object(",
-     "    if (host_config().addon_file.empty()) return;\n    for (uint32_t h : kDailyHidden) hide_scene_object(")
-edit("runtime/overrides.cpp", "    if (c->r[1] == kDailyArea) {",
-     "    if (c->r[1] == kDailyArea && !host_config().addon_file.empty()) {")
 
 # ---- "Player 1" da corrida e da sala -> nome da licenca (escolhido no launcher) ----
 _ov = root / "tools/lift_overrides.txt"
@@ -2982,23 +3118,6 @@ edit(_IO, '    *host_path = host_config().run_dir + p;\n    return true;\n', r''
     return true;
 ''')
 
-# ---- com o LAN ligado, o balao volta a ser o Multiplayer original (o port o trocava por Corrida Rapida) ----
-_QR = "runtime/quick_race.cpp"
-edit(_QR, 'void quick_race_tap(CPUState* c) {\n    if (c->r[1] != kBubbleArea) return fn_004c03c8_orig(c);\n', r'''void quick_race_tap(CPUState* c) {
-    if (c->r[1] != kBubbleArea) return fn_004c03c8_orig(c);
-    if (std::getenv("SAART_LAN")) {  // multiplayer original, sem a trava de desbloqueio
-        g_in_tap = true;
-        fn_004c03c8_orig(c);
-        g_in_tap = false;
-        return;
-    }
-''')
-edit(_QR, 'void quick_race_menu(CPUState* c, uint32_t menu) {\n',
-     'void quick_race_menu(CPUState* c, uint32_t menu) {\n    if (std::getenv("SAART_LAN")) return;  // rotulo e icone originais\n')
-# fora do toque a trava tambem sai, para o balao nao aparecer bloqueado
-edit(_QR, '    if (!g_in_tap) return fn_004c0398_orig(c);\n',
-     '    if (!g_in_tap && !std::getenv("SAART_LAN")) return fn_004c0398_orig(c);\n')
-
 # ---- nome do jogador (aparece na licenca), escolhido no launcher ----
 edit(_JNI, '    if (n == "getOwnerName") return new_string("Player");\n', r'''    if (n == "getOwnerName") {
         const char* name = std::getenv("SAART_NAME");
@@ -3370,13 +3489,6 @@ if _anchor in _m_text and _log not in _m_text:
     _m_text = _m_text.replace(_anchor, _log, 1)
 _m_path.write_text(_m_text, encoding="utf-8")
 print("patch.py: correcoes finais aplicadas (multiplayer e frame presentation)")
-
-# ---- multiplayer com SASRT+: o Finish do menu ainda desviava o balao para a Corrida Rapida ----
-# Liberar o toque e o rotulo nao bastava: com corridas ja concluidas no save (o caso do SASRT+), main_finish
-# escolhia um evento do World Tour e largava direto.
-edit(_QR, '    const std::vector<uint32_t> races = finished_races(), racers = owned_racers(c);\n',
-     '    if (std::getenv("SAART_LAN")) return fn_004c3d80_orig(c);  // multiplayer original\n'
-     '    const std::vector<uint32_t> races = finished_races(), racers = owned_racers(c);\n')
 
 # ---- mod loader: arquivos avulsos por cima do OBB (e do SASRT+) ----
 # O launcher junta os mods ativos em mods/mods.zip; o jogo ve OBB + SASRT+ + mods como um so OBB.
@@ -4494,4 +4606,97 @@ _friend = "const uint32_t tex = ld32(fake + 0x98);\n"
 assert _s.count(_friend) == 1, "patch.py: textura do amigo nao encontrada"
 _p.write_text(_s.replace(_friend, "const uint32_t tex = ld32(fake + 0x98) ? ld32(fake + 0x98) : ld32(fake + 0x88);\n"))
 print("patch.py: copia da foto sem ponteiro velho ok")
+
+# ---- foto na sala v4: corrige o crash (textura liberada duas vezes) ----
+# A copia do usuario herdava +0x84 (a textura dona): o jogo liberava a textura do jogador
+# original e o heap corrompia. +0x98 e um semaforo, nao a textura; a textura pronta fica
+# em +0x88 e so aparece depois que a thread de render roda. Agora cada jogador tem UM
+# objeto proprio, guardado, que o jogo reaproveita (ele mesmo libera a textura anterior).
+_p = root / _MT
+_s = _p.read_text()
+_a = _s.index("uint32_t g_my_picture = 0;")
+_n = _s.index("void lobby_name(CPUState* c) {", _a)
+_m = _s.index("uint32_t fresh_local_picture(CPUState* c) {", _n)
+_e = _s.index("void mobile_tour_install() {", _m)
+_friend_fn = _s[_s.index("uint32_t friend_picture(CPUState* c, uint32_t slot) {", _a):_s.index("    uint32_t hash = 0;\n", _a)]
+_name_fn = _s[_n:_m]
+_new = r"""uint32_t g_user = 0;          // SumoUser_Platform local (o do jogo; nunca mexemos nele)
+bool g_making_photo = false;  // o hook picture_created ignora os nossos objetos
+unsigned g_lobby_visit = 1;
+struct Photo {
+    uint32_t obj = 0;     // SumoUser_Platform proprio, nunca liberado
+    unsigned visit = 0;   // visita a sala em que a textura foi pedida
+    bool queued = false;  // tarefa de render pedida
+};
+Photo g_local_photo;
+std::map<uint32_t, Photo> g_friend_photos;  // hash da foto -> objeto
+// devolve a SlTexture* pronta, ou 0 enquanto a thread de render nao terminou
+uint32_t photo_texture(CPUState* c, Photo& p, const uint8_t* rgba) {
+    const bool pending = p.obj && p.queued && !ld32(p.obj + 0x88);
+    if (!pending && p.visit != g_lobby_visit) {
+        if (!p.obj) {
+            p.obj = guest_malloc(0x200);
+            if (!p.obj) return 0;
+            std::memcpy(g_guest_mem + p.obj, g_guest_mem + g_user, 0x148);  // sizeof(SumoUser)
+            std::memset(g_guest_mem + p.obj + 0x84, 0, 0x1c);  // textura, tamanho, buffer, semaforo
+        }
+        p.visit = g_lobby_visit;
+        st32(p.obj + 0x88, 0);
+        st32(p.obj + 0x94, 0);
+        const CPUState saved = *c;
+        saart_photo_override = rgba;
+        g_making_photo = true;
+        guest_invoke(c, 0x003fa59c, {p.obj});  // CreateProfilePicture
+        g_making_photo = false;
+        saart_photo_override = nullptr;
+        *c = saved;
+        p.queued = ld32(p.obj + 0x94) || ld32(p.obj + 0x88);
+        host_log("[foto] textura pedida, objeto " + std::to_string(p.obj) + "\n");
+    }
+    return ld32(p.obj + 0x88);
+}
+""" + _friend_fn + r"""    uint32_t hash = 0;
+    if (!saart_peer_photo_at(name.c_str(), remote_index, players == 2, nullptr, &hash)) return 0;
+    static std::vector<uint8_t> rgba(256 * 256 * 4);
+    saart_peer_photo_at(name.c_str(), remote_index, players == 2, rgba.data(), &hash);
+    return photo_texture(c, g_friend_photos[hash], rgba.data());
+}
+void picture_created(CPUState* c) {  // SumoUser_Platform::CreateProfilePicture
+    const uint32_t self = c->r[0], lr = c->r[14];
+    fn_003fa59c_orig(c);
+    if (!g_making_photo) g_user = self;
+    c->r[15] = lr;
+}
+""" + _name_fn + r"""bool new_lobby_visit() {
+    static std::chrono::steady_clock::time_point last{};
+    const auto now = std::chrono::steady_clock::now();
+    const bool fresh = now - last > std::chrono::milliseconds(500);
+    last = now;
+    return fresh;
+}
+void lobby_picture(CPUState* c) {  // Network_LobbyGetPlayerPicture(vaga) -> SlTexture*
+    const uint32_t slot = c->r[0], lr = c->r[14];
+    if (new_lobby_visit()) ++g_lobby_visit;
+    const CPUState saved = *c;
+    uint32_t tex = 0;
+    if (g_user) {
+        if (guest_invoke(c, 0x00562e9c, {slot}))  // Network_LobbyIsLocal
+            tex = photo_texture(c, g_local_photo, nullptr);
+        else
+            tex = friend_picture(c, slot);
+    }
+    *c = saved;
+    if (tex) {
+        c->r[0] = tex;
+    } else {
+        c->r[0] = slot;
+        c->r[14] = lr;
+        fn_00562dd0_orig(c);
+    }
+    c->r[15] = lr;
+}
+
+"""
+_p.write_text(_s[:_a] + _new + _s[_e:])
+print("patch.py: foto da sala v4 ok")
 
