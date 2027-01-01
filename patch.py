@@ -193,6 +193,25 @@ $form.AcceptButton = $play
 ''')
     print("patch.py: Windows (launcher, tela cheia e idioma) ok")
 
+# Windows com llvm-mingw (traz o pthread): o que o MSVC incluia sozinho
+if PLATFORM == "windows":
+    write("runtime/win_compat.h", '''#pragma once
+#include <cmath>
+#include <cstdlib>
+#include <cstring>
+inline void* memmem(const void* hay, size_t hn, const void* needle, size_t nn) {
+    const char* h = static_cast<const char*>(hay);
+    if (!nn) return const_cast<char*>(h);
+    for (size_t i = 0; i + nn <= hn; ++i)
+        if (!std::memcmp(h + i, needle, nn)) return const_cast<char*>(h + i);
+    return nullptr;
+}
+''')
+    edit("CMakeLists.txt", "if(WIN32)\n  add_compile_definitions(_CRT_SECURE_NO_WARNINGS)\n",
+         "if(WIN32)\n  add_compile_definitions(_CRT_SECURE_NO_WARNINGS)\n"
+         "  add_compile_options($<$<COMPILE_LANGUAGE:CXX>:SHELL:-include ${CMAKE_SOURCE_DIR}/runtime/win_compat.h>)\n"
+         "  add_link_options(-static)\n")
+
 # iOS: o game.apk vai dentro do app (como game.pak) e e copiado para Documents/original na primeira abertura
 if PLATFORM == "ios":
     edit("platform/ios/ios_files.mm", "std::vector<std::string> organize_documents() {\n    std::vector<std::string> log;\n",
@@ -3240,7 +3259,13 @@ std::shared_ptr<ObbView> ObbView::open(const std::string& obb_path, const std::s
             const std::string& name = it->first;
             const bool lang_stz = name.size() >= 7 && name.compare(name.size() - 4, 4, ".stz") == 0 &&
                 name[name.size() - 7] == '_' && lang_codes.count(name.substr(name.size() - 6, 2));
-            if (it->second == 0 && lang_stz) it = winner.erase(it);
+            // so tira a traducao do OBB quando o SASRT+ tem o ingles do mesmo arquivo; o resto fica de reserva
+            bool covered = false;
+            if (it->second == 0 && lang_stz && name.substr(name.size() - 6, 2) != "EN") {
+                const auto en = winner.find(name.substr(0, name.size() - 6) + "EN.stz");
+                covered = en != winner.end() && en->second != 0;
+            }
+            if (covered) it = winner.erase(it);
             else ++it;
         }
     }
