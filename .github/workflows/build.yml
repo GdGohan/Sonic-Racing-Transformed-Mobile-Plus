@@ -119,7 +119,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           pip install capstone pyelftools unicorn
-          gh release download -R NationalSecurityAgency/ghidra -p 'ghidra_*.zip' -O ghidra.zip
+          # fixo: o 12.2 exige JDK 25 e o workflow usa o 21
+          gh release download Ghidra_12.1.4_build -R NationalSecurityAgency/ghidra -p 'ghidra_*.zip' -O ghidra.zip
           if [ "$RUNNER_OS" = Windows ]; then 7z x -y ghidra.zip > /dev/null; else unzip -q ghidra.zip; fi
           mv ghidra_*_PUBLIC ghidra
 
@@ -301,7 +302,13 @@ jobs:
         if: matrix.platform == 'ios'
         working-directory: src
         run: |
-          [ -d build-ios/angle/libEGL.framework ] || sh tools/ios/build_angle.sh
+          if [ ! -d build-ios/angle/libEGL.framework ]; then
+            # o script desliga a atualizacao do depot_tools, entao o python dele precisa ser preparado antes
+            mkdir -p "$HOME/angle-ios"
+            git clone https://chromium.googlesource.com/chromium/tools/depot_tools.git "$HOME/angle-ios/depot_tools"
+            "$HOME/angle-ios/depot_tools/ensure_bootstrap"
+            sh tools/ios/build_angle.sh
+          fi
           sh tools/ios/build_app.sh
           # embute a lib e os assets no IPA (o app copia para Documents na primeira abertura)
           cd build-ios
