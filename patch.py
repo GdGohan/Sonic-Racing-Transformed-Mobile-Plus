@@ -62,6 +62,137 @@ const bool upgrades_capped_on = (override_fn_005626d0 = upgrades_capped, true);
 }  // namespace
 ''')
 
+# ---- Windows: abrir com dois cliques (sem argumentos) e jogar sem limite de tempo ----
+if PLATFORM == "windows":
+    _GM = "platform/desktop/game_main.cpp"
+    edit("CMakeLists.txt", "platform/desktop/audio_wasapi.cpp\n      platform/common/game_app.cpp)",
+         "platform/desktop/audio_wasapi.cpp\n      platform/common/game_app.cpp platform/common/zip_extract.cpp)")
+    edit(_GM, '#include "lifted_rt.h"\n', r'''#include "lifted_rt.h"
+#include "zip_extract.h"
+#include <filesystem>
+#define NOMINMAX
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+''')
+    edit(_GM, "int main(int argc, char** argv) {\n", r'''int main(int argc, char** argv) {
+    // dois cliques: tudo fica na pasta do .exe
+    static std::vector<std::string> play_args;
+    static std::vector<char*> play_argv;
+    if (argc < 2) {
+        namespace fs = std::filesystem;
+        char self[MAX_PATH] = {0};
+        GetModuleFileNameA(nullptr, self, MAX_PATH);
+        std::error_code ec;
+        fs::current_path(fs::path(self).parent_path(), ec);
+        fs::create_directories("original/obb", ec);
+        fs::create_directories("original/lib/armeabi-v7a", ec);
+        fs::create_directories("saves", ec);
+        const char* lib = "original/lib/armeabi-v7a/libASN_App_Android_10_Unity.so";
+        std::string why;
+        if (!fs::exists(lib) && !app::zip_extract("original/game.apk", "lib/armeabi-v7a/libASN_App_Android_10_Unity.so", lib, &why)) {
+            MessageBoxA(nullptr, "Coloque o game.apk na pasta original e o .obb em original\\obb.", "SASRT", MB_ICONERROR);
+            return 1;
+        }
+        std::freopen("log.txt", "w", stderr);
+        std::setvbuf(stderr, nullptr, _IONBF, 0);
+        std::string width = "1280", height = "720", language = "auto";
+        bool fullscreen = false, plus = true;
+        if (FILE* f = std::fopen("config.ini", "r")) {
+            char line[128], k[32], v[32];
+            while (std::fgets(line, sizeof line, f)) {
+                if (std::sscanf(line, " %31[^= ] = %31s", k, v) != 2) continue;
+                const std::string key = k, val = v;
+                if (key == "width") width = val;
+                else if (key == "height") height = val;
+                else if (key == "fullscreen") fullscreen = val == "1";
+                else if (key == "sasrtplus") plus = val == "1";
+                else if (key == "language") language = val;
+            }
+            std::fclose(f);
+        }
+        if (fullscreen) _putenv_s("SASRT_FULLSCREEN", "1");
+        static const char* langs[][3] = {{"CH","zh","CN"},{"RU","ru","RU"},{"PT","pt","BR"},{"SP","es","ES"},{"EN","en","US"},
+            {"JP","ja","JP"},{"FR","fr","FR"},{"GE","de","DE"},{"IT","it","IT"},{"KO","ko","KR"}};
+        std::string code = language;
+        if (code == "auto") {  // idioma do Windows
+            char iso[9] = {0};
+            GetLocaleInfoA(LOCALE_USER_DEFAULT, LOCALE_SISO639LANGNAME, iso, sizeof iso);
+            for (auto& l : langs) if (std::string(iso) == l[1]) code = l[0];
+        }
+        for (auto& l : langs)
+            if (code == l[0]) { _putenv_s("SAART_LANGUAGE", l[1]); _putenv_s("SAART_COUNTRY", l[2]); }
+        if (plus && fs::exists("original/SAARTplus.zip")) guest::host_config().addon_file = "original/SAARTplus.zip";
+        play_args = {argv[0], lib, "--run-dir", "saves", "--size", width + "x" + height, "--stubs", "saves/stubs.txt",
+                     "--frames", "18446744073709551615", "--timeout", "1000000000"};
+        for (auto& a : play_args) play_argv.push_back(a.data());
+        play_argv.push_back(nullptr);
+        argc = (int)play_args.size();
+        argv = play_argv.data();
+    }
+''')
+    # tela cheia sem borda
+    _DW = "platform/desktop/desktop_window_win32.cpp"
+    edit(_DW, "    DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;\n    RECT r{0, 0, w, h};\n    AdjustWindowRect(&r, style, FALSE);\n",
+         r'''    DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
+    const bool fullscreen = std::getenv("SASRT_FULLSCREEN") != nullptr;
+    if (fullscreen) {
+        SetProcessDPIAware();
+        style = WS_POPUP;
+        w = GetSystemMetrics(SM_CXSCREEN);
+        h = GetSystemMetrics(SM_CYSCREEN);
+    }
+    RECT r{0, 0, w, h};
+    AdjustWindowRect(&r, style, FALSE);
+''')
+    edit(_DW, "style, CW_USEDEFAULT, CW_USEDEFAULT,", "style, fullscreen ? 0 : CW_USEDEFAULT, fullscreen ? 0 : CW_USEDEFAULT,")
+
+    # idioma: o NDK emulado respondia sempre en_US
+    _N = "runtime/android/ndk.cpp"
+    edit(_N, "    F(AConfiguration_getLanguage) { st8(c->r[1], 'e'); st8(c->r[1] + 1, 'n'); } END,\n",
+         '''    F(AConfiguration_getLanguage) { const char* v = std::getenv("SAART_LANGUAGE"); if (!v || !v[0] || !v[1]) v = "en"; st8(c->r[1], v[0]); st8(c->r[1] + 1, v[1]); } END,\n''')
+    edit(_N, "    F(AConfiguration_getCountry) { st8(c->r[1], 'U'); st8(c->r[1] + 1, 'S'); } END,\n",
+         '''    F(AConfiguration_getCountry) { const char* v = std::getenv("SAART_COUNTRY"); if (!v || !v[0] || !v[1]) v = "US"; st8(c->r[1], v[0]); st8(c->r[1] + 1, v[1]); } END,\n''')
+    _s = (root / _N).read_text()
+    if "#include <cstdlib>" not in _s:
+        (root / _N).write_text(_s.replace("#include <cstring>\n", "#include <cstring>\n#include <cstdlib>\n", 1))
+
+    # launcher (PowerShell, ja vem no Windows)
+    write("platform/desktop/launcher/Jogar SASRT.bat",
+          '@echo off\r\nstart "" powershell -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "%~dp0Launcher.ps1"\r\n')
+    write("platform/desktop/launcher/Launcher.ps1", r'''Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+$dir = $PSScriptRoot
+$ini = Join-Path $dir 'config.ini'
+$cfg = @{ width = '1280'; height = '720'; fullscreen = '0'; language = 'auto'; sasrtplus = '1' }
+if (Test-Path $ini) { Get-Content $ini | ForEach-Object { $k, $v = $_ -split '=', 2; if ($v) { $cfg[$k.Trim()] = $v.Trim() } } }
+
+$form = New-Object Windows.Forms.Form -Property @{ Text = 'SASRT GdGohan Edition'; ClientSize = '320,210'; FormBorderStyle = 'FixedDialog'; MaximizeBox = $false; StartPosition = 'CenterScreen' }
+function Label($text, $y) { $form.Controls.Add((New-Object Windows.Forms.Label -Property @{ Text = $text; Location = "15,$($y + 3)"; Width = 90 })) }
+function Combo($y, $items, $value) {
+    $c = New-Object Windows.Forms.ComboBox -Property @{ Location = "110,$y"; Width = 190; DropDownStyle = 'DropDownList' }
+    [void]$c.Items.AddRange($items)
+    $c.SelectedItem = $value
+    if ($c.SelectedIndex -lt 0) { $c.SelectedIndex = 0 }
+    $form.Controls.Add($c); $c
+}
+Label 'Idioma' 15
+$lang = Combo 15 @('auto', 'PT', 'EN', 'SP', 'FR', 'GE', 'IT', 'JP', 'KO', 'CH', 'RU') $cfg.language
+Label 'Resolucao' 50
+$res = Combo 50 @('1280x720', '1600x900', '1920x1080', '2560x1440') "$($cfg.width)x$($cfg.height)"
+$full = New-Object Windows.Forms.CheckBox -Property @{ Text = 'Tela cheia'; Location = '110,85'; Width = 190; Checked = ($cfg.fullscreen -eq '1') }
+$plus = New-Object Windows.Forms.CheckBox -Property @{ Text = 'Usar SASRT+'; Location = '110,110'; Width = 190; Checked = ($cfg.sasrtplus -eq '1') }
+$play = New-Object Windows.Forms.Button -Property @{ Text = 'Jogar'; Location = '110,150'; Size = '190,40' }
+$play.Add_Click({
+    $w, $h = $res.SelectedItem -split 'x'
+    Set-Content $ini @("width=$w", "height=$h", "fullscreen=$([int]$full.Checked)", "language=$($lang.SelectedItem)", "sasrtplus=$([int]$plus.Checked)")
+    Start-Process (Join-Path $dir 'saart_run.exe') -WorkingDirectory $dir
+    $form.Close()
+})
+$form.Controls.AddRange(@($full, $plus, $play))
+$form.AcceptButton = $play
+[void]$form.ShowDialog()
+''')
+    print("patch.py: Windows (launcher, tela cheia e idioma) ok")
+
 # fora do Android so entra a correcao acima: o resto (launcher, LAN, Bluetooth) e especifico do Android
 if not PLATFORM.startswith("android"):
     print(f"patch.py: ok ({PLATFORM}, so a correcao do crash)")
