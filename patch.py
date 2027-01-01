@@ -89,6 +89,10 @@ if PLATFORM == "windows":
         fs::create_directories("original/lib/armeabi-v7a", ec);
         fs::create_directories("saves", ec);
         const char* lib = "original/lib/armeabi-v7a/libASN_App_Android_10_Unity.so";
+        // caminho ABSOLUTO da lib: os dialogos abaixo mudam o diretorio atual do processo
+        // (sem OFN_NOCHANGEDIR), e argv[1] relativo ia procurar a lib na pasta do zip
+        // selecionado -> "[host] FAIL: cannot open original/lib/.../libASN_App_Android_10_Unity.so"
+        static std::string lib_abs = (fs::path(self).parent_path() / lib).string();
         std::string why;
         if (!fs::exists(lib) && !app::zip_extract("original/game.apk", "lib/armeabi-v7a/libASN_App_Android_10_Unity.so", lib, &why)) {
             // sem nome fixo: pede o game.apk no explorador (filter .apk)
@@ -97,7 +101,7 @@ if PLATFORM == "windows":
             ofn.hwndOwner = nullptr; ofn.lpstrFile = apkpath; ofn.nMaxFile = MAX_PATH;
             ofn.lpstrFilter = "APK do jogo (*.apk)\0*.apk\0Todos os arquivos (*.*)\0*.*\0";
             ofn.lpstrTitle = "Selecione o game.apk";
-            ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST;
+            ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;  // nao mudar o diretorio atual
             if (!GetOpenFileNameA(&ofn) || !app::zip_extract(apkpath, "lib/armeabi-v7a/libASN_App_Android_10_Unity.so", lib, &why)) {
                 MessageBoxA(nullptr, "Selecione o game.apk do Sonic & All-Stars Racing Transformed.", "SASRT", MB_ICONERROR);
                 return 1;
@@ -150,15 +154,15 @@ if PLATFORM == "windows":
                 ofn.hwndOwner = nullptr; ofn.lpstrFile = addonpath; ofn.nMaxFile = MAX_PATH;
                 ofn.lpstrFilter = "Addon SASRT+ (*.zip)\0*.zip\0Todos os arquivos (*.*)\0*.*\0";
                 ofn.lpstrTitle = "Selecione o SAARTplus.zip (Cancelar = jogar sem o addon)";
-                ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST;
-                if (GetOpenFileNameA(&ofn)) {
+                ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;  // nao mudar o diretorio atual
+                if (GetOpenFileNameA(&ofn) && std::string(addonpath).find(".apk") == std::string::npos) {
                     guest::host_config().addon_file = addonpath;
                     std::error_code ec3;
                     fs::copy_file(addonpath, "original/SAARTplus.zip", fs::copy_options::overwrite_existing, ec3);
                 }
             }
         }
-        play_args = {argv[0], lib, "--run-dir", "saves", "--size", width + "x" + height, "--stubs", "saves/stubs.txt",
+        play_args = {argv[0], lib_abs, "--run-dir", "saves", "--size", width + "x" + height, "--stubs", "saves/stubs.txt",
                      "--frames", "18446744073709551615", "--timeout", "1000000000"};
         for (auto& a : play_args) play_argv.push_back(a.data());
         play_argv.push_back(nullptr);
@@ -294,6 +298,52 @@ if PLATFORM == "ios":
 # Com o addon presente o comportamento nao muda (roda as duas vezes).
 edit("runtime/mobile_tour.cpp", "    const uint32_t lr = c->r[14];\n    fn_004e3e84_orig(c);\n",
      "    const uint32_t lr = c->r[14];\n    if (host_config().addon_file.empty()) { fn_004e3e84_orig(c); return; }\n    fn_004e3e84_orig(c);\n")
+
+# rede de seguranca de shaders (vale para windows/linux/ios tambem): se o programa nao ligar,
+# TODOS os shaders dele voltam ao fonte do jogo. Sem isto no Windows, um fragmento patcheado
+# que pedia saart_wp sem o vertice correspondente derrubava o jogo (raise/SIGTRAP apos o
+# "program 185 failed to link", crash 20270101_151249). Fica ANTES do sys.exit de proposito.
+# rede de seguranca: se o programa nao ligar, TODOS os shaders dele voltam ao fonte do jogo
+# (no modo leve o fragment shader pedia saart_wp e o vertex shader, sem o sol do port, nao entregava)
+edit("runtime/gles_host.cpp", "NameMap<std::string> g_unpatched_src;",
+     "NameMap<std::string> g_game_src;       // fonte do jogo de todo shader alterado\nNameMap<std::string> g_unpatched_src;")
+edit("runtime/gles_host.cpp", "                g_unpatched_src[c->r[0]] = src;  // restored if the patched source fails to compile\n",
+     "                g_unpatched_src[c->r[0]] = src;  // restored if the patched source fails to compile\n                g_game_src[c->r[0]] = src;\n")
+edit("runtime/gles_host.cpp", "        } else {\n            gl.glShaderSource(c->r[0], n, strs.data(), lens);\n",
+     "        } else {\n            { std::lock_guard<std::mutex> lk(g_mu); g_game_src.erase(c->r[0]); }\n            gl.glShaderSource(c->r[0], n, strs.data(), lens);\n")
+edit("runtime/gles_host.cpp", "        log_link_failure(c->r[0]);\n        warm_program_linked(c->r[0]);",
+     r"""        {
+            I ok = 1;
+            gl.glGetProgramiv(c->r[0], 0x8B82, &ok);
+            if (!ok) {
+                U ids[8] = {};
+                I na = 0, back = 0;
+                gl.glGetAttachedShaders(c->r[0], 8, &na, ids);
+                for (I k = 0; k < na && k < 8; ++k) {
+                    std::string game;
+                    {
+                        std::lock_guard<std::mutex> lk(g_mu);
+                        auto it = g_game_src.find(ids[k]);
+                        if (it != g_game_src.end()) game = it->second;
+                    }
+                    if (game.empty()) continue;
+                    const char* one = game.c_str();
+                    gl.glShaderSource(ids[k], 1, &one, nullptr);
+                    gl.glCompileShader(ids[k]);
+                    { std::lock_guard<std::mutex> lk(g_mu); g_game_src.erase(ids[k]); }
+                    ++back;
+                }
+                if (back) {
+                    gl.glLinkProgram(c->r[0]);
+                    I ok2 = 1;
+                    gl.glGetProgramiv(c->r[0], 0x8B82, &ok2);
+                    if (ok2) host_log("[fallback] program " + std::to_string(c->r[0]) + " religado com os shaders do jogo\n");
+                    else host_log("[fallback] program " + std::to_string(c->r[0]) + " AINDA nao ligou nem com os shaders do jogo\n");
+                }
+            }
+        }
+        log_link_failure(c->r[0]);
+        warm_program_linked(c->r[0]);""")
 
 # fora do Android so entra a correcao acima: o resto (launcher, LAN, Bluetooth) e especifico do Android
 if not PLATFORM.startswith("android"):
@@ -1506,44 +1556,6 @@ edit(GL, "void gl_set_platform(const GlPlatform& p_in) {",
 # sem o SASRT+ nao existem as planilhas do Mobile Tour: rodar o setup so uma vez
 edit("runtime/mobile_tour.cpp", "    const uint32_t lr = c->r[14];\n    fn_004e3e84_orig(c);\n",
      "    const uint32_t lr = c->r[14];\n    if (host_config().addon_file.empty()) { fn_004e3e84_orig(c); return; }\n    fn_004e3e84_orig(c);\n")
-
-# rede de seguranca: se o programa nao ligar, TODOS os shaders dele voltam ao fonte do jogo
-# (no modo leve o fragment shader pedia saart_wp e o vertex shader, sem o sol do port, nao entregava)
-edit(GL, "NameMap<std::string> g_unpatched_src;",
-     "NameMap<std::string> g_game_src;       // fonte do jogo de todo shader alterado\nNameMap<std::string> g_unpatched_src;")
-edit(GL, "                g_unpatched_src[c->r[0]] = src;  // restored if the patched source fails to compile\n",
-     "                g_unpatched_src[c->r[0]] = src;  // restored if the patched source fails to compile\n                g_game_src[c->r[0]] = src;\n")
-edit(GL, "        } else {\n            gl.glShaderSource(c->r[0], n, strs.data(), lens);\n",
-     "        } else {\n            { std::lock_guard<std::mutex> lk(g_mu); g_game_src.erase(c->r[0]); }\n            gl.glShaderSource(c->r[0], n, strs.data(), lens);\n")
-edit(GL, "        log_link_failure(c->r[0]);\n        warm_program_linked(c->r[0]);",
-     r"""        {
-            I ok = 1;
-            gl.glGetProgramiv(c->r[0], 0x8B82, &ok);
-            if (!ok) {
-                U ids[8] = {};
-                I na = 0, back = 0;
-                gl.glGetAttachedShaders(c->r[0], 8, &na, ids);
-                for (I k = 0; k < na && k < 8; ++k) {
-                    std::string game;
-                    {
-                        std::lock_guard<std::mutex> lk(g_mu);
-                        auto it = g_game_src.find(ids[k]);
-                        if (it != g_game_src.end()) game = it->second;
-                    }
-                    if (game.empty()) continue;
-                    const char* one = game.c_str();
-                    gl.glShaderSource(ids[k], 1, &one, nullptr);
-                    gl.glCompileShader(ids[k]);
-                    ++back;
-                }
-                if (back) {
-                    gl.glLinkProgram(c->r[0]);
-                    host_log("[fallback] program " + std::to_string(c->r[0]) + " religado com os shaders do jogo\n");
-                }
-            }
-        }
-        log_link_failure(c->r[0]);
-        warm_program_linked(c->r[0]);""")
 
 # audio: o aviso "bloco tocado" sai no ritmo do som, como no OpenSL real. Em rajadas, o mixer do
 # jogo nao enchia o bloco a tempo e o anterior tocava de novo (voz robotica)
