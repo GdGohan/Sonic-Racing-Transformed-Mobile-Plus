@@ -331,6 +331,39 @@ int keycode_for_vk(WPARAM vk) {
 """)
     edit(_DW, "        bool axis_key = w == 'A' || w == 'D' || w == 'W' || w == 'S';\n",
          "        bool axis_key = w == 'A' || w == 'D' || is_bound(w);\n")
+    # ---- controle XInput (Xbox 360 etc.): so A e B funcionavam ----
+    # O front end do Windows lia o controle mas nunca avisava o jogo (gl_set_gamepad_connected): ele ficava no modo
+    # toque e nao lia o gamepad na corrida. Agora faz como o iOS: avisa, cursor nos menus e gatilhos tambem como L2/R2.
+    edit(_DW, '#include "android/android.h"\n', '#include "android/android.h"\n#include "pad_cursor.h"\n')
+    edit(_DW, "    kButtonX = 99, kButtonY = 100, kButtonL1 = 102, kButtonR1 = 103, kButtonStart = 108, kButtonSelect = 109,\n",
+         "    kButtonX = 99, kButtonY = 100, kButtonL1 = 102, kButtonR1 = 103, kButtonStart = 108, kButtonSelect = 109,\n"
+         "    kButtonL2 = 104, kButtonR2 = 105,\n")
+    # procura o controle nas 4 portas (nem sempre ele e o jogador 1)
+    edit(_DW, "    connected = g_xinput_get_state(0, &st) == 0;\n",
+         """    static DWORD slot = 0;
+    connected = connected && g_xinput_get_state(slot, &st) == 0;
+    for (DWORD i = 0; i < 4 && !connected; ++i)
+        if (g_xinput_get_state(i, &st) == 0) slot = i, connected = true;
+    guest::gl_set_gamepad_connected(connected);
+    const double now = GetTickCount64() / 1000.0;
+    if (!connected) {  // solta o toque do cursor se o controle saiu no meio
+        float sx = 0, sy = 0;
+        bool a = false;
+        guest::pad_cursor_update(now, false, &sx, &sy, &a);
+    }
+""")
+    edit(_DW, "        const struct { WORD bit; int key; } map[] = {\n",
+         """        // menus: o analogico esquerdo move um cursor e o A toca onde ele esta (na corrida nao muda nada)
+        bool a_button = (x.buttons & 0x1000) != 0;
+        guest::pad_cursor_update(now, true, &p.axes[kAxisX], &p.axes[kAxisY], &a_button);
+        if (a_button) p.keys.insert(kButtonA);
+        if (p.axes[kAxisLTrigger] > 0.3f) p.keys.insert(kButtonL2);
+        if (p.axes[kAxisRTrigger] > 0.3f) p.keys.insert(kButtonR2);
+        const struct { WORD bit; int key; } map[] = {
+""")
+    edit(_DW, "            {0x1000, kButtonA}, {0x2000, kButtonB}", "            /* A acima */ {0x2000, kButtonB}")
+    edit(_DW, "        SetCapture(h);\n        g_mouse_down = true;\n",
+         "        guest::pad_cursor_finger();\n        SetCapture(h);\n        g_mouse_down = true;\n")
     print("patch.py: Windows (launcher, tela cheia e idioma) ok")
 
 # Windows com llvm-mingw (traz o pthread): o que o MSVC incluia sozinho
@@ -4223,6 +4256,21 @@ edit(_M, '        guest::gl_set_gamepad_connected(true);\n        A::push_joysti
 edit(_M, '    guest::gl_set_gamepad_connected(false);  // tocou na tela: botoes de toque voltam\n',
      '    guest::gl_set_gamepad_connected(false);  // tocou na tela: botoes de toque voltam\n    g_pad = g_remote = false;\n    guest::pad_cursor_finger();\n')
 edit(_M, '        pump(16);\n        poll_rotation();\n', '        pump(16);\n        pad_poll();\n        poll_rotation();\n')
+# gamepad no Android: gatilhos tambem como L2/R2 (como no iOS: so com os eixos nao acelerava nem freava) e o
+# direcional, que o Xbox 360 manda como eixo (HAT) e nao como tecla
+edit(_M, '    if (std::memcmp(a, sent, sizeof a) != 0) { A::push_joystick(a);',
+     r"""    if (!g_remote) {
+        a[17] = std::max(a[17], a[23]);  // alguns controles mandam BRAKE / GAS no lugar dos gatilhos
+        a[18] = std::max(a[18], a[22]);
+        brake = a[17] > 0.3f;
+        gas = a[18] > 0.3f;
+    }
+    const bool hat[4] = {a[16] < -0.5f, a[16] > 0.5f, a[15] < -0.5f, a[15] > 0.5f};
+    const int hat_key[4] = {AKEYCODE_DPAD_UP, AKEYCODE_DPAD_DOWN, AKEYCODE_DPAD_LEFT, AKEYCODE_DPAD_RIGHT};
+    static bool sent_hat[4];
+    for (int i = 0; i < 4; ++i)
+        if (hat[i] != sent_hat[i]) A::push_key(hat[i] ? 0 : 1, hat_key[i]), sent_hat[i] = hat[i];
+    if (std::memcmp(a, sent, sizeof a) != 0) { A::push_joystick(a);""")
 print("patch.py: controle remoto e cursor ok")
 
 # ---- foto dos amigos na sala (LAN/VPN/Bluetooth): cada aparelho manda a sua foto, em 128x128, por um canal UDP proprio ----
