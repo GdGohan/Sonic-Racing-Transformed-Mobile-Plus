@@ -193,6 +193,19 @@ $form.AcceptButton = $play
 ''')
     print("patch.py: Windows (launcher, tela cheia e idioma) ok")
 
+# iOS: o game.apk vai dentro do app (como game.pak) e e copiado para Documents/original na primeira abertura
+if PLATFORM == "ios":
+    edit("platform/ios/ios_files.mm", "std::vector<std::string> organize_documents() {\n    std::vector<std::string> log;\n",
+         '''std::vector<std::string> organize_documents() {
+    std::vector<std::string> log;
+    NSString* bundled = [NSBundle.mainBundle pathForResource:@"game" ofType:@"pak"];
+    if (bundled && !exists(original_dir() + "/game.apk")) {
+        mkdirs(original_dir());
+        if ([[NSFileManager defaultManager] copyItemAtPath:bundled toPath:ns(original_dir() + "/game.apk") error:nil])
+            log.push_back("bundled game.apk copied");
+    }
+''')
+
 # fora do Android so entra a correcao acima: o resto (launcher, LAN, Bluetooth) e especifico do Android
 if not PLATFORM.startswith("android"):
     print(f"patch.py: ok ({PLATFORM}, so a correcao do crash)")
