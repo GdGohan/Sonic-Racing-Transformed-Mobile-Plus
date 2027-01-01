@@ -222,12 +222,30 @@ jobs:
           $ANDROID_NDK_LATEST_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip --strip-debug out/lib/$ABI/libsaart.so
 
           # ícone do seu game.apk (reserva: own_icon.png do repositório)
-          mkdir -p out/res/mipmap-xxxhdpi out/assets out/classes out/dex
-          ICON=out/res/mipmap-xxxhdpi/ic_launcher.png
+          RES=out/res
+          mkdir -p $RES/drawable-nodpi $RES/drawable-xhdpi $RES/mipmap-anydpi $RES/mipmap-anydpi-v26 out/assets out/classes out/dex
+          ICON=$RES/drawable-nodpi/icon_art.png
           if ! unzip -p original/game.apk res/mipmap/ic_launcher.png > "$ICON" 2>/dev/null || [ ! -s "$ICON" ]; then
             P=$($BT/aapt2 dump badging original/game.apk | sed -n "s/^application-icon-[0-9]*:'\(.*\.png\)'$/\1/p" | tail -1)
             if [ -n "$P" ]; then unzip -p original/game.apk "$P" > "$ICON"; else cp "$GITHUB_WORKSPACE/own_icon.png" "$ICON"; fi
           fi
+
+          cp "$GITHUB_WORKSPACE/banner.png" $RES/drawable-xhdpi/banner.png
+          cp "$GITHUB_WORKSPACE/ic_launcher_monochrome.png" $RES/drawable-nodpi/icon_mono.png
+
+          # Android 5 a 7: ícone simples
+          printf '%s\n' \
+            '<bitmap xmlns:android="http://schemas.android.com/apk/res/android" android:src="@drawable/icon_art"/>' \
+            > $RES/mipmap-anydpi/ic_launcher.xml
+
+          # Android 8+: ícone adaptativo (monochrome = ícone temático do Android 13+)
+          printf '%s\n' \
+            '<adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">' \
+            '  <background android:drawable="@android:color/black"/>' \
+            '  <foreground><inset android:drawable="@drawable/icon_art" android:inset="12%"/></foreground>' \
+            '  <monochrome><inset android:drawable="@drawable/icon_mono" android:inset="12%"/></monochrome>' \
+            '</adaptive-icon>' \
+            > $RES/mipmap-anydpi-v26/ic_launcher.xml
 
           # o jogo vai dentro do APK; game.id diz ao launcher quando copiar de novo
           cp original/game.pak out/assets/game.pak
@@ -286,6 +304,10 @@ jobs:
           cmake -S . -B build-win -G Ninja -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ -DCMAKE_BUILD_TYPE=Release
           cmake --build build-win --target saart_run -j 2
           mkdir -p out && cp build-win/saart_run.exe out/
+          mkdir -p out/original/obb
+          cp platform/desktop/launcher/* out/
+          echo "Coloque aqui o game.apk" > out/original/COLOQUE_O_GAME_APK_AQUI.txt
+          echo "Coloque aqui o .obb" > out/original/obb/COLOQUE_O_OBB_AQUI.txt
           gh release download assets --repo GdGohan/private-assets --pattern 'libEGL.dll' --pattern 'libGLESv2.dll' --dir out || echo "sem ANGLE para Windows"
       - uses: actions/upload-artifact@v4
         if: matrix.platform == 'windows'
