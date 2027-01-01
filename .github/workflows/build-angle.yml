@@ -163,6 +163,24 @@ jobs:
           fetch --nohooks --no-history angle
           gclient sync --no-history
 
+      - name: Usar o Windows SDK instalado no runner
+        working-directory: angle
+        shell: python
+        run: |
+          import os, pathlib, re
+          inc = pathlib.Path(r"C:\Program Files (x86)\Windows Kits\10\Include")
+          found = [d.name for d in inc.glob("10.*")
+                   if (d / "um" / "dcomp.h").is_file() and (d / "ucrt").is_dir()]
+          assert found, "nenhum Windows SDK completo encontrado"
+          sdk = max(found, key=lambda v: tuple(map(int, v.split("."))))
+          print("SDK escolhido:", sdk, "| disponiveis:", found)
+          for f in ("build/vs_toolchain.py", "build/toolchain/win/setup_toolchain.py"):
+              p = pathlib.Path(f)
+              s, n = re.subn(r"^SDK_VERSION = '[^']+'", f"SDK_VERSION = '{sdk}'",
+                             p.read_text(encoding="utf-8"), flags=re.M)
+              assert n == 1, f
+              p.write_text(s, encoding="utf-8")
+
       - name: Gerar configuração GN
         working-directory: angle
         run: |
