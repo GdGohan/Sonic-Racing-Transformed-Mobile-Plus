@@ -4030,3 +4030,219 @@ edit(_M, '    guest::gl_set_gamepad_connected(false);  // tocou na tela: botoes 
      '    guest::gl_set_gamepad_connected(false);  // tocou na tela: botoes de toque voltam\n    g_pad = g_remote = false;\n    guest::pad_cursor_finger();\n')
 edit(_M, '        pump(16);\n        poll_rotation();\n', '        pump(16);\n        pad_poll();\n        poll_rotation();\n')
 print("patch.py: controle remoto e cursor ok")
+
+# ---- foto dos amigos na sala (LAN/VPN/Bluetooth): cada aparelho manda a sua foto, em 128x128, por um canal UDP proprio ----
+edit(_IO, '}  // namespace lan\n', r'''
+constexpr uint16_t kPhotoPort = 45871;
+constexpr int kSide = 128, kChunk = 1024, kChunks = kSide * kSide * 3 / kChunk;  // 48 pedacos
+struct Packet {
+    char magic[4];  // "SFT1"
+    uint8_t type, idx;  // type: 1 = pedaco, 2 = recebi tudo
+    uint8_t hash[4];
+    char name[16];
+    uint8_t data[kChunk];
+};
+constexpr size_t kHead = sizeof(Packet) - kChunk;
+struct Photo { uint32_t hash = 0; uint64_t got = 0; std::vector<uint8_t> rgb; bool done() const { return got == (1ull << kChunks) - 1; } };
+std::set<uint32_t> peers;            // IPs que ja mandaram pacotes do jogo (protegido por mu)
+std::map<std::string, Photo> photos;  // nome do amigo -> foto (protegido por mu)
+
+bool my_photo(std::vector<uint8_t>* rgb, uint32_t* hash) {
+    const char* path = std::getenv("SAART_AVATAR");
+    FILE* f = path ? std::fopen(path, "rb") : nullptr;
+    if (!f) return false;
+    std::vector<uint8_t> raw(256 * 256 * 4);
+    const bool ok = std::fread(raw.data(), 1, raw.size(), f) == raw.size();
+    std::fclose(f);
+    if (!ok) return false;
+    rgb->resize(kSide * kSide * 3);
+    uint32_t h = 2166136261u;
+    for (int y = 0; y < kSide; y++)
+        for (int x = 0; x < kSide; x++)
+            for (int k = 0; k < 3; k++) {  // media de 2x2
+                const size_t p = (size_t)(y * 2 * 256 + x * 2) * 4 + k;
+                const uint8_t v = (uint8_t)((raw[p] + raw[p + 4] + raw[p + 1024] + raw[p + 1028]) / 4);
+                (*rgb)[(size_t)(y * kSide + x) * 3 + k] = v;
+                h = (h ^ v) * 16777619u;
+            }
+    *hash = h;
+    return true;
+}
+
+void photo_thread() {
+    const int s = ::socket(AF_INET, SOCK_DGRAM, 0);
+    sockaddr_in me{};
+    me.sin_family = AF_INET;
+    me.sin_port = htons(kPhotoPort);
+    const timeval tv{0, 200000};
+    if (s < 0 || ::bind(s, (const sockaddr*)&me, sizeof me) != 0) {
+        std::fprintf(stderr, "[foto] canal da foto nao abriu\n");
+        if (s >= 0) ::close(s);
+        return;
+    }
+    ::setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+    using clock = std::chrono::steady_clock;
+    std::map<uint32_t, clock::time_point> acked;  // IP -> quando confirmou
+    std::vector<uint8_t> mine;
+    uint32_t myhash = 0;
+    const bool have = my_photo(&mine, &myhash);
+    const char* nm = std::getenv("SAART_NAME");
+    const std::string myname = std::string(nm ? nm : "Player").substr(0, 15);
+    clock::time_point last{};
+    for (;;) {
+        Packet p{};
+        sockaddr_in from{};
+        socklen_t fl = sizeof from;
+        const ssize_t r = recv(s, &p, sizeof p, 0, &from, &fl);
+        if (r >= (ssize_t)kHead && std::memcmp(p.magic, "SFT1", 4) == 0) {
+            uint32_t h;
+            std::memcpy(&h, p.hash, 4);
+            if (p.type == 2 && h == myhash) acked[from.sin_addr.s_addr] = clock::now();
+            if (p.type == 1 && p.idx < kChunks && r == (ssize_t)sizeof p) {
+                const std::string who(p.name, ::strnlen(p.name, 15));
+                bool done;
+                {
+                    std::lock_guard<std::mutex> lk(mu);
+                    if (photos.size() >= 16 && !photos.count(who)) continue;
+                    Photo& ph = photos[who];
+                    if (ph.hash != h || ph.rgb.empty()) ph.hash = h, ph.got = 0, ph.rgb.assign(kSide * kSide * 3, 0);
+                    std::memcpy(&ph.rgb[(size_t)p.idx * kChunk], p.data, kChunk);
+                    ph.got |= 1ull << p.idx;
+                    done = ph.done();
+                }
+                if (done) {
+                    Packet a = p;
+                    a.type = 2;
+                    send(s, &a, kHead, 0, from);
+                }
+            }
+        }
+        if (!have || clock::now() - last < std::chrono::seconds(1)) continue;
+        last = clock::now();
+        std::vector<uint32_t> to;
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            to.assign(peers.begin(), peers.end());
+        }
+        for (uint32_t ip : to) {
+            auto it = acked.find(ip);  // reenvia a cada 30 s: o amigo pode ter reaberto o jogo
+            if (it != acked.end() && last - it->second < std::chrono::seconds(30)) continue;
+            sockaddr_in t = me;
+            t.sin_addr.s_addr = ip;
+            Packet o{};
+            std::memcpy(o.magic, "SFT1", 4);
+            o.type = 1;
+            std::memcpy(o.hash, &myhash, 4);
+            std::memcpy(o.name, myname.data(), myname.size());
+            for (int i = 0; i < kChunks; i++) {
+                o.idx = (uint8_t)i;
+                std::memcpy(o.data, &mine[(size_t)i * kChunk], kChunk);
+                send(s, &o, sizeof o, 0, t);
+                ::usleep(3000);
+            }
+        }
+    }
+}
+
+void note_peer(uint32_t ip) {
+    if (ip == htonl(INADDR_LOOPBACK)) return;
+    static std::set<uint32_t> own;
+    static std::chrono::steady_clock::time_point listed{};
+    std::lock_guard<std::mutex> lk(mu);
+    if (std::chrono::steady_clock::now() - listed > std::chrono::seconds(5)) {
+        listed = std::chrono::steady_clock::now();
+        own.clear();
+        for (const Iface& i : ifaces()) own.insert(i.ip);
+    }
+    if (own.count(ip) || (bt() && ip == bt_ip(bt())) || peers.size() >= 16) return;
+    static bool started = false;
+    peers.insert(ip);
+    if (!started) started = true, std::thread(photo_thread).detach();
+}
+}  // namespace lan
+
+extern "C" const uint8_t* saart_photo_override = nullptr;  // usada pelo jni.cpp no lugar do avatar.rgba
+
+// Foto do amigo em 256x256 RGBA. sole: so ha um amigo na sala, entao serve a unica foto recebida.
+extern "C" int saart_peer_photo(const char* name, int sole, uint8_t* rgba, uint32_t* hash) {
+    std::lock_guard<std::mutex> lk(lan::mu);
+    auto it = lan::photos.find(std::string(name).substr(0, 15));
+    if (it == lan::photos.end() && sole && lan::photos.size() == 1) it = lan::photos.begin();
+    if (it == lan::photos.end() || !it->second.done()) return 0;
+    *hash = it->second.hash;
+    if (rgba)
+        for (int y = 0; y < 256; y++)
+            for (int x = 0; x < 256; x++) {
+                const uint8_t* s = &it->second.rgb[(size_t)((y / 2) * lan::kSide + x / 2) * 3];
+                uint8_t* d = rgba + (size_t)(y * 256 + x) * 4;
+                d[0] = s[0], d[1] = s[1], d[2] = s[2], d[3] = 255;
+            }
+    return 1;
+}
+namespace lan {
+}  // namespace lan
+''')
+edit(_IO, '#include <cerrno>\n', '#include <cerrno>\n#include <thread>\n')
+# anota de quem chegam os pacotes do jogo (so no socket do jogo, nao no canal da foto)
+edit(_IO, "const ssize_t r = lan::recv(s, g_guest_mem + c->r[1], c->r[2], (int)c->r[3], &a, &al);",
+     "const ssize_t r = lan::recv(s, g_guest_mem + c->r[1], c->r[2], (int)c->r[3], &a, &al);\n            if (r > 0) lan::note_peer(a.sin_addr.s_addr);")
+
+# o Java simulado entrega a foto do amigo quando pedido
+edit(_JNI, '        const bool ok = f && std::fread(raw.data(), 1, raw.size(), f) == raw.size();\n        if (f) std::fclose(f);\n',
+     '        bool ok = f && std::fread(raw.data(), 1, raw.size(), f) == raw.size();\n        if (f) std::fclose(f);\n'
+     '        if (saart_photo_override) std::memcpy(raw.data(), saart_photo_override, raw.size()), ok = true;\n')
+edit(_JNI, '// ---- the Java side: answers by method name ----\n',
+     'extern "C" const uint8_t* saart_photo_override;\n// ---- the Java side: answers by method name ----\n')
+
+# vaga remota: cria a textura com a foto recebida, usando uma copia do objeto do usuario local
+_MT = "runtime/mobile_tour.cpp"
+edit(_MT, 'uint32_t g_my_picture = 0;  // SlTexture* da foto escolhida no launcher\n',
+     r'''uint32_t g_my_picture = 0;  // SlTexture* da foto escolhida no launcher
+uint32_t g_user = 0;        // SumoUser_Platform local
+uint32_t friend_picture(CPUState* c, uint32_t slot) {
+    if (!g_user) return 0;
+    const uint32_t p = guest_invoke(c, 0x00562cfc, {slot});  // Network_LobbyGetPlayerName
+    if (!p) return 0;
+    const std::string name(reinterpret_cast<const char*>(g_guest_mem + p), ::strnlen(reinterpret_cast<const char*>(g_guest_mem + p), 15));
+    int players = 0;
+    for (uint32_t i = 0; i < 4; ++i) {
+        const uint32_t q = guest_invoke(c, 0x00562cfc, {i});
+        players += q && g_guest_mem[q] != 0;
+    }
+    uint32_t hash = 0;
+    if (!saart_peer_photo(name.c_str(), players == 2, nullptr, &hash)) return 0;
+    static std::map<uint32_t, uint32_t> made;  // hash da foto -> SlTexture*
+    auto it = made.find(hash);
+    if (it != made.end()) return it->second;
+    const uint32_t fake = guest_malloc(0x200);  // fica alocado: o jogo guarda o ponteiro
+    if (!fake) return 0;
+    std::memcpy(g_guest_mem + fake, g_guest_mem + g_user, 0x200);
+    g_guest_mem[fake + 0x9c] = 0;  // nao liberar a textura do jogador local
+    std::memset(g_guest_mem + fake + 0x88, 0, 4);
+    std::vector<uint8_t> rgba(256 * 256 * 4);
+    saart_peer_photo(name.c_str(), players == 2, rgba.data(), &hash);
+    const uint32_t mine = g_user;
+    saart_photo_override = rgba.data();
+    guest_invoke(c, 0x003fa59c, {fake});
+    saart_photo_override = nullptr;
+    g_user = mine;
+    const uint32_t tex = ld32(fake + 0x88);
+    host_log("[foto] textura do amigo " + name + " " + std::to_string(tex) + "\n");
+    if (tex) made[hash] = tex;
+    return tex;
+}
+''')
+edit(_MT, '    fn_003fa59c_orig(c);\n    g_my_picture = ld32(self + 0x88);\n',
+     '    fn_003fa59c_orig(c);\n    if (!saart_photo_override) g_user = self, g_my_picture = ld32(self + 0x88);\n')
+edit(_MT, '    c->r[0] = slot;\n    c->r[14] = lr;\n    fn_00562dd0_orig(c);\n',
+     '    if (!local) {\n        const CPUState saved = *c;\n        const uint32_t tex = friend_picture(c, slot);\n        *c = saved;\n'
+     '        if (tex) {\n            c->r[0] = tex;\n            c->r[15] = lr;\n            return;\n        }\n    }\n'
+     '    c->r[0] = slot;\n    c->r[14] = lr;\n    fn_00562dd0_orig(c);\n')
+_p = root / _MT
+_s = _p.read_text()
+if "saart_peer_photo(const char*" not in _s:
+    # declaracoes globais, antes do primeiro namespace do arquivo
+    _i = _s.index("namespace")
+    _p.write_text(_s[:_i] + '#include <map>\nextern "C" const uint8_t* saart_photo_override;\n'
+                  'extern "C" int saart_peer_photo(const char* name, int sole, uint8_t* rgba, uint32_t* hash);\n\n' + _s[_i:])
+print("patch.py: foto dos amigos na sala ok")
