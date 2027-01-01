@@ -193,6 +193,7 @@ jobs:
           is_component_build = false
           angle_enable_d3d11 = true
           angle_enable_vulkan = false
+          angle_enable_wgpu = false
           symbol_level = 0
           treat_warnings_as_errors = false
           '@ | Set-Content out\win\args.gn -Encoding ascii
