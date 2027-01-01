@@ -329,13 +329,14 @@ jobs:
           GH_TOKEN="${{ github.token }}" gh release download 20261202 -R mstorsjo/llvm-mingw -p "$MINGW.zip" -D "$RUNNER_TEMP"
           7z x -y "$(cygpath "$RUNNER_TEMP")/$MINGW.zip" -o"$(cygpath -w "$RUNNER_TEMP")" > /dev/null
           export PATH="$(cygpath "$RUNNER_TEMP")/$MINGW/bin:$PATH"
-          cmake -S . -B build-win -G Ninja -DCMAKE_C_COMPILER=x86_64-w64-mingw32-clang -DCMAKE_CXX_COMPILER=x86_64-w64-mingw32-clang++ -DCMAKE_BUILD_TYPE=Release
+          cmake -S . -B build-win -G Ninja -DCMAKE_C_COMPILER=x86_64-w64-mingw32-clang -DCMAKE_CXX_COMPILER=x86_64-w64-mingw32-clang++ -DCMAKE_BUILD_TYPE=Release -DCMAKE_EXE_LINKER_FLAGS="-Wl,--disable-dynamicbase -Wl,-Map=saart_run.map"
           cmake --build build-win --target saart_run -j 2
           mkdir -p out && cp build-win/saart_run.exe out/
+          cp build-win/saart_run.map out/
           mkdir -p out/original/obb
           cp platform/desktop/launcher/* out/
           cp original/game.pak out/original/game.apk
-          echo "Coloque aqui o .obb" > out/original/obb/COLOQUE_O_OBB_AQUI.txt
+          echo "obb here" > out/original/obb/OBB_HERE.txt
           gh release download assets --repo GdGohan/private-assets --pattern angle-win-x64.zip --dir "$RUNNER_TEMP/angle-win"
           7z x -y "$(cygpath "$RUNNER_TEMP")/angle-win/angle-win-x64.zip" -o"$(cygpath -w "$RUNNER_TEMP")\angle-win\dll" > /dev/null
           find "$(cygpath "$RUNNER_TEMP")/angle-win/dll" -name '*.dll' -exec cp {} out/ \;
