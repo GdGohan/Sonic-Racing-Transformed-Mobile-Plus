@@ -4773,3 +4773,158 @@ _p.write_text(_s[:_a] + _new + _s[_e:])
 print("patch.py: foto da sala v4 ok")
 
 fix_large_zips()
+
+# ---- modo online (teste, 2 jogadores): a ponte do Bluetooth por WebSocket, no relay do Cloudflare ----
+_ONLINE_URL = "https://sasrtmp-multiplayer.siribarra02.workers.dev"
+
+edit(_J, '        static void run(Activity a, String[] cfg) {\n', r'''        static synchronized void send(java.io.OutputStream o, int op, byte[] d) throws IOException {
+            java.io.ByteArrayOutputStream b = new java.io.ByteArrayOutputStream();
+            b.write(0x80 | op);
+            if (d.length < 126) b.write(0x80 | d.length);
+            else if (d.length < 65536) { b.write(0x80 | 126); b.write(d.length >> 8); b.write(d.length); }
+            else return;
+            byte[] k = new byte[4];
+            new java.security.SecureRandom().nextBytes(k);
+            b.write(k);
+            for (int i = 0; i < d.length; i++) b.write(d[i] ^ k[i & 3]);
+            o.write(b.toByteArray());
+            o.flush();
+        }
+
+        static String line(java.io.InputStream in) throws IOException {
+            StringBuilder s = new StringBuilder();
+            for (int c; (c = in.read()) != '\n'; ) {
+                if (c < 0) throw new IOException("servidor fechou");
+                if (c != '\r') s.append((char) c);
+            }
+            return s.toString();
+        }
+
+        // cfg = host|join ws SERVIDOR SALA
+        static void online(Activity a, String[] cfg, java.util.concurrent.BlockingQueue<byte[]> out,
+                java.net.DatagramSocket udp, java.net.InetAddress lo) throws InterruptedException {
+            while (true) {
+                Thread writer = null;
+                try {
+                    java.net.URL u = new java.net.URL(cfg[2]);
+                    try (javax.net.ssl.SSLSocket s = (javax.net.ssl.SSLSocket) javax.net.ssl.SSLSocketFactory
+                            .getDefault().createSocket(u.getHost(), u.getPort() < 0 ? 443 : u.getPort())) {
+                        s.setSoTimeout(15000);
+                        s.startHandshake();
+                        if (!javax.net.ssl.HttpsURLConnection.getDefaultHostnameVerifier().verify(u.getHost(), s.getSession()))
+                            throw new IOException("certificado invalido");
+                        final java.io.OutputStream o = s.getOutputStream();
+                        o.write(("GET /sala/" + cfg[3] + " HTTP/1.1\r\nHost: " + u.getHost()
+                                + "\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\n"
+                                + "Sec-WebSocket-Key: " + android.util.Base64.encodeToString(
+                                        java.util.UUID.randomUUID().toString().substring(0, 16).getBytes(), android.util.Base64.NO_WRAP)
+                                + "\r\n\r\n").getBytes("US-ASCII"));
+                        java.io.DataInputStream in = new java.io.DataInputStream(new java.io.BufferedInputStream(s.getInputStream()));
+                        String status = line(in);
+                        if (!status.contains(" 101")) throw new IOException(status);
+                        while (!line(in).isEmpty()) { }
+                        s.setSoTimeout(0);
+                        toast(a, "Online: sala " + cfg[3]);
+                        out.clear();
+                        writer = new Thread(() -> {
+                            try {
+                                while (true) {
+                                    byte[] f = out.poll(20, java.util.concurrent.TimeUnit.SECONDS);
+                                    if (f == null) { send(o, 9, new byte[0]); continue; }
+                                    byte[] m = new byte[f.length + 1];
+                                    m[0] = (byte) 255;
+                                    System.arraycopy(f, 0, m, 1, f.length);
+                                    send(o, 2, m);
+                                }
+                            } catch (Exception e) { /* conexao encerrada */ }
+                        });
+                        writer.start();
+                        while (true) {
+                            int op = in.readUnsignedByte() & 15;
+                            int n = in.readUnsignedByte() & 127;
+                            if (n == 126) n = in.readUnsignedShort();
+                            else if (n == 127) throw new IOException("pacote grande demais");
+                            byte[] f = new byte[n];
+                            in.readFully(f);
+                            if (op == 8) break;
+                            if (op == 9) send(o, 10, f);
+                            if (op != 2 || n < 5) continue;
+                            int port = (f[3] & 255) << 8 | (f[4] & 255);  // [origem][porta origem][porta destino]
+                            f[3] = f[1];
+                            f[4] = f[2];
+                            udp.send(new java.net.DatagramPacket(f, 3, n - 3, lo, port));
+                        }
+                    }
+                } catch (Exception e) {
+                    android.util.Log.w("saart-online", e);
+                    toast(a, "Online: " + e.getMessage());
+                } finally {
+                    if (writer != null) writer.interrupt();
+                }
+                Thread.sleep(3000);
+            }
+        }
+
+        static void run(Activity a, String[] cfg) {
+''')
+
+edit(_J, '                android.bluetooth.BluetoothAdapter bt = android.bluetooth.BluetoothAdapter.getDefaultAdapter();\n                android.bluetooth.BluetoothServerSocket server = null;\n',
+     '                if (cfg.length == 4 && cfg[1].equals("ws")) { online(a, cfg, out, udp, lo); return; }\n'
+     '                android.bluetooth.BluetoothAdapter bt = android.bluetooth.BluetoothAdapter.getDefaultAdapter();\n                android.bluetooth.BluetoothServerSocket server = null;\n')
+
+edit(_J, '(btFile.exists() ? t("ligado", "on")', '(btFile.exists() && onlineCfg(btFile) == null ? t("ligado", "on")')
+
+edit(_J, '        box.addView(btButton);\n', r'''        box.addView(btButton);
+        final Button netButton = new Button(this);
+        netButton.setText(onlineCfg(btFile) == null ? t("Online: desligado", "Online: off") : "Online: " + onlineCfg(btFile)[3]);
+        netButton.setOnClickListener(v -> onlineMenu(btFile, netButton));
+        box.addView(netButton);
+''')
+
+edit(_J, '    File original() {', r'''    static String[] onlineCfg(File f) {
+        try (java.io.BufferedReader r = new java.io.BufferedReader(new java.io.FileReader(f))) {
+            String[] c = r.readLine().trim().split(" ");
+            return c.length == 4 && c[1].equals("ws") ? c : null;
+        } catch (Exception e) { return null; }
+    }
+
+    void onlineMenu(final File file, final Button button) {
+        final String def = "__URL__";
+        final android.content.SharedPreferences p = getSharedPreferences("online", 0);
+        final android.widget.LinearLayout l = new android.widget.LinearLayout(this);
+        l.setOrientation(android.widget.LinearLayout.VERTICAL);
+        final android.widget.EditText server = new android.widget.EditText(this);
+        server.setSingleLine();
+        server.setHint(t("Servidor (vazio = padrão)", "Server (empty = default)"));
+        server.setText(p.getString("server", def));
+        final android.widget.EditText room = new android.widget.EditText(this);
+        room.setSingleLine();
+        room.setHint(t("Código da sala (4 a 12 letras/números)", "Room code (4-12 letters/digits)"));
+        room.setText(p.getString("room", ""));
+        l.addView(server);
+        l.addView(room);
+        final android.content.DialogInterface.OnClickListener go = (d, which) -> {
+            String s = server.getText().toString().trim(), c = room.getText().toString().trim().toUpperCase(Locale.ROOT);
+            if (s.isEmpty()) s = def;
+            if (!s.contains("://")) s = "https://" + s;
+            if (!s.startsWith("https://") || s.contains(" ") || !c.matches("[A-Z0-9]{4,12}")) {
+                android.widget.Toast.makeText(this, t("Servidor ou código inválido", "Invalid server or code"), android.widget.Toast.LENGTH_LONG).show();
+                return;
+            }
+            p.edit().putString("server", s).putString("room", c).apply();
+            try (java.io.FileWriter w = new java.io.FileWriter(file)) {
+                w.write((which == android.content.DialogInterface.BUTTON_POSITIVE ? "host ws " : "join ws ") + s + " " + c);
+            } catch (IOException e) { return; }
+            button.setText("Online: " + c);
+        };
+        new android.app.AlertDialog.Builder(this).setTitle("Online").setView(l)
+            .setPositiveButton(t("Criar sala", "Host"), go)
+            .setNegativeButton(t("Entrar", "Join"), go)
+            .setNeutralButton(t("Desligar", "Off"), (d, w) -> {
+                if (onlineCfg(file) != null) file.delete();
+                button.setText(t("Online: desligado", "Online: off"));
+            }).show();
+    }
+
+    File original() {'''.replace("__URL__", _ONLINE_URL))
+print("patch.py: modo online ok")
