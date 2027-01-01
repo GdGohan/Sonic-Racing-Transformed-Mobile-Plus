@@ -329,7 +329,12 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GH_PAT }}
         run: |
-          cmake -S . -B build-win -G Ninja -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_FLAGS=-D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH
+          # llvm-mingw traz o pthread.h que o MSVC nao tem
+          MINGW=llvm-mingw-20261202-ucrt-x86_64
+          GH_TOKEN="${{ github.token }}" gh release download 20261202 -R mstorsjo/llvm-mingw -p "$MINGW.zip" -D "$RUNNER_TEMP"
+          7z x -y "$(cygpath "$RUNNER_TEMP")/$MINGW.zip" -o"$(cygpath -w "$RUNNER_TEMP")" > /dev/null
+          export PATH="$(cygpath "$RUNNER_TEMP")/$MINGW/bin:$PATH"
+          cmake -S . -B build-win -G Ninja -DCMAKE_C_COMPILER=x86_64-w64-mingw32-clang -DCMAKE_CXX_COMPILER=x86_64-w64-mingw32-clang++ -DCMAKE_BUILD_TYPE=Release
           cmake --build build-win --target saart_run -j 2
           mkdir -p out && cp build-win/saart_run.exe out/
           mkdir -p out/original/obb
