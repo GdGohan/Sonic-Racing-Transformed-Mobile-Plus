@@ -91,13 +91,19 @@ jobs:
           mv src/original/original.apk src/original/game.apk
 
           cd src/original
-          unzip -o game.apk lib/armeabi-v7a/libASN_App_Android_10_Unity.so
+          # python funciona nos tres sistemas (o runner Windows nao achou o unzip)
+          python -c "import zipfile; zipfile.ZipFile('game.apk').extract('lib/armeabi-v7a/libASN_App_Android_10_Unity.so')"
 
-          # pacote embutido no launcher: a lib e os assets, sem compressao (o jogo nao descompacta)
-          mkdir pak
-          unzip -q game.apk lib/armeabi-v7a/libASN_App_Android_10_Unity.so -d pak
-          unzip -q game.apk 'assets/*' -d pak || [ $? -eq 11 ]
-          (cd pak && zip -q -0 -X -r ../game.pak .)
+          # pacote embutido em todos os ports: so a lib e os assets, sem compressao (python: o Windows nao tem zip)
+          python - <<'PY'
+          import zipfile
+          lib = 'lib/armeabi-v7a/libASN_App_Android_10_Unity.so'
+          with zipfile.ZipFile('game.apk') as src, zipfile.ZipFile('../game.pak', 'w', zipfile.ZIP_STORED) as pak:
+              for n in src.namelist():
+                  if n == lib or (n.startswith('assets/') and not n.endswith('/')):
+                      pak.writestr(n, src.read(n))
+          PY
+          mv ../game.pak .
 
       - uses: actions/setup-java@v4
         with: { distribution: temurin, java-version: '21' }
@@ -108,7 +114,8 @@ jobs:
         run: |
           pip install capstone pyelftools unicorn
           gh release download -R NationalSecurityAgency/ghidra -p 'ghidra_*.zip' -O ghidra.zip
-          unzip -q ghidra.zip && mv ghidra_*_PUBLIC ghidra
+          if [ "$RUNNER_OS" = Windows ]; then 7z x -y ghidra.zip > /dev/null; else unzip -q ghidra.zip; fi
+          mv ghidra_*_PUBLIC ghidra
 
       - name: Gerar listas de análise
         working-directory: src
@@ -118,7 +125,10 @@ jobs:
           EXPORT_DIR="$GITHUB_WORKSPACE/export"
           mkdir -p "$GHIDRA_PROJECT_DIR" "$EXPORT_DIR"
           python tools/data_tables.py
-          python tools/cheat_syms.py original/lib/armeabi-v7a/libASN_App_Android_10_Unity.so
+          # o patch.py so cria o cheat_syms.py no Android
+          if [ -f tools/cheat_syms.py ]; then
+            python tools/cheat_syms.py original/lib/armeabi-v7a/libASN_App_Android_10_Unity.so
+          fi
           H="$GITHUB_WORKSPACE/ghidra/support/analyzeHeadless"
           if [ "$RUNNER_OS" = Windows ]; then H="$H.bat"; fi
           "$H" "$GHIDRA_PROJECT_DIR" saart \
@@ -287,6 +297,11 @@ jobs:
         run: |
           [ -d build-ios/angle/libEGL.framework ] || sh tools/ios/build_angle.sh
           sh tools/ios/build_app.sh
+          # embute a lib e os assets no IPA (o app copia para Documents na primeira abertura)
+          cd build-ios
+          mkdir -p Payload/SAART.app
+          cp ../original/game.pak Payload/SAART.app/game.pak
+          zip -q SASRTplus.ipa Payload/SAART.app/game.pak
       - uses: actions/upload-artifact@v4
         if: matrix.platform == 'ios'
         with:
@@ -306,7 +321,7 @@ jobs:
           mkdir -p out && cp build-win/saart_run.exe out/
           mkdir -p out/original/obb
           cp platform/desktop/launcher/* out/
-          echo "Coloque aqui o game.apk" > out/original/COLOQUE_O_GAME_APK_AQUI.txt
+          cp original/game.pak out/original/game.apk
           echo "Coloque aqui o .obb" > out/original/obb/COLOQUE_O_OBB_AQUI.txt
           gh release download assets --repo GdGohan/private-assets --pattern 'libEGL.dll' --pattern 'libGLESv2.dll' --dir out || echo "sem ANGLE para Windows"
       - uses: actions/upload-artifact@v4
