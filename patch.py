@@ -73,6 +73,7 @@ if PLATFORM == "windows":
 #define NOMINMAX
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include <commdlg.h>  // OPENFILENAMEA: fica de fora com WIN32_LEAN_AND_MEAN
 ''')
     edit(_GM, "int main(int argc, char** argv) {\n", r'''int main(int argc, char** argv) {
     // dois cliques: tudo fica na pasta do .exe
@@ -4425,3 +4426,48 @@ edit(_MT, '        guest_invoke(c, 0x003fa59c, {g_user});\n',
         if (!g_my_picture) g_my_picture = ld32(g_user + 0x88);
 ''')
 print("patch.py: v3 nome/foto da vaga local (host sozinho) ok")
+
+# ---- foto na sala some ao trocar de tela: nao reaproveitar a textura entre visitas ----
+# O jogo descarta a textura quando a sala fecha; o ponteiro guardado ficava velho.
+# Cada nova visita a sala (> 500 ms sem desenhar) cria uma textura nossa, numa copia
+# do objeto do usuario, que o usuario nunca libera.
+edit(_MT, "void lobby_picture(CPUState* c) {", r"""uint32_t fresh_local_picture(CPUState* c) {
+    const uint32_t fake = guest_malloc(0x200);
+    if (!fake) return 0;
+    std::memcpy(g_guest_mem + fake, g_guest_mem + g_user, 0x200);
+    g_guest_mem[fake + 0x9c] = 0;
+    std::memset(g_guest_mem + fake + 0x98, 0, 4);
+    const CPUState saved = *c;
+    const uint32_t user = g_user, mine = g_my_picture;
+    guest_invoke(c, 0x003fa59c, {fake});  // o hook picture_created roda aqui
+    *c = saved;
+    g_user = user, g_my_picture = mine;
+    uint32_t tex = ld32(fake + 0x98);
+    if (!tex) tex = ld32(fake + 0x88);
+    return tex;
+}
+bool new_lobby_visit() {
+    static std::chrono::steady_clock::time_point last{};
+    const auto now = std::chrono::steady_clock::now();
+    const bool fresh = now - last > std::chrono::milliseconds(500);
+    last = now;
+    return fresh;
+}
+void lobby_picture(CPUState* c) {""")
+edit(_MT, "    if (local && !g_my_picture && g_user) {\n", """    static bool stale = false;
+    if (new_lobby_visit()) stale = true, g_friend_pictures.clear();
+    if (local && stale && g_user) {
+        stale = false;
+        g_my_picture = fresh_local_picture(c);
+        host_log("[foto] sala reaberta, textura nova " + std::to_string(g_my_picture) + "\\n");
+    }
+    if (local && !g_my_picture && g_user) {
+""")
+edit(_MT, "    static std::map<uint32_t, uint32_t> made;  // hash da foto -> SlTexture*\n", "")
+_p = root / _MT
+_s = _p.read_text()
+_s = _s.replace("made.find(hash)", "g_friend_pictures.find(hash)").replace("it != made.end()", "it != g_friend_pictures.end()").replace("made[hash] = tex", "g_friend_pictures[hash] = tex")
+_s = _s.replace("uint32_t friend_picture(CPUState* c, uint32_t slot) {", "std::map<uint32_t, uint32_t> g_friend_pictures;  // hash da foto -> SlTexture*\nuint32_t friend_picture(CPUState* c, uint32_t slot) {", 1)
+if "#include <chrono>" not in _s: _s = "#include <chrono>\n" + _s
+_p.write_text(_s)
+print("patch.py: foto persiste entre telas ok")
