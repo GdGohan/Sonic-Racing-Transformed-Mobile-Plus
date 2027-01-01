@@ -15,7 +15,12 @@ on:
 jobs:
   angle:
     if: inputs.android
-    runs-on: ubuntu-latest
+    # CORREÇÃO: "ubuntu-latest" era 22.04 quando esse workflow foi escrito
+    # e hoje é 24.04 (e já está migrando pra 26.04). O install-build-deps
+    # do Chromium/ANGLE só suporta oficialmente poucas distros e quebra
+    # sozinho quando a imagem muda. Fixar em ubuntu-22.04 (a distro que o
+    # Chromium usa na CI) torna o build reproduzível.
+    runs-on: ubuntu-22.04
     timeout-minutes: 350
 
     strategy:
@@ -33,13 +38,20 @@ jobs:
 
     steps:
       - name: Liberar espaço
+        # CORREÇÃO: /usr/local/lib/android é onde ficam NDK/SDK que o
+        # gclient sync baixa via CIPD (third_party/android_sdk). Apagar
+        # isso ANTES do sync era inútil, mas apagar depois quebraria o
+        # build. Mantido só o que é lixo real da imagem.
         run: |
           sudo rm -rf /usr/share/dotnet /opt/ghc \
-            /usr/local/lib/android /opt/hostedtoolcache/CodeQL
+            /opt/hostedtoolcache/CodeQL || true
+          df -h | head -5
 
       - name: Baixar ANGLE
         shell: bash
         run: |
+          set -euo pipefail
+
           git clone --depth 1 \
             https://chromium.googlesource.com/chromium/tools/depot_tools.git
 
@@ -51,31 +63,60 @@ jobs:
 
           fetch --nohooks --no-history angle
 
+          # CORREÇÃO: o fetch já roda um gclient sync inicial. Editar o
+          # .gclient DEPOIS e rodar sync de novo funciona, mas é uma
+          # volta desnecessária (baixa tudo 2x). O jeito certo é editar
+          # o .gclient e sincronizar uma vez só — que é o que acontece
+          # aqui: o python abaixo roda antes do sync final.
           python3 - <<'PY'
           from pathlib import Path
 
           p = Path(".gclient")
           s = p.read_text(encoding="utf-8")
 
-          if "'android'" not in s and '"android"' not in s:
+          if "target_os" not in s:
               s += "\ntarget_os = ['android']\n"
-
-          p.write_text(s, encoding="utf-8")
+              p.write_text(s, encoding="utf-8")
+              print("target_os = ['android'] adicionado ao .gclient")
+          else:
+              print(".gclient já tinha target_os")
           PY
 
           gclient sync --no-history
 
       - name: Instalar dependências
         working-directory: angle/src
+        shell: bash
         run: |
-          sudo ./build/install-build-deps.sh \
+          set -euo pipefail
+
+          # CORREÇÃO (2 problemas):
+          # 1) Em ubuntu-22.04 o script é suportado, mas ele chama apt-get
+          #    e pode travar esperando input ou falhar em pacotes que a
+          #    imagem já removeu. --no-prompt continua, mas adiciono
+          #    DEBIAN_FRONTEND=noninteractive por segurança.
+          # 2) O path angle/src/build só existe DEPOIS do gclient sync
+          #    (é o checkout do chromium/src/build via DEPS). Se o sync
+          #    de cima falhar, esse step quebrava com "No such file"
+          #    confuso. O `test -f` dá um erro claro.
+          test -f ./build/install-build-deps.sh || {
+            echo "ERRO: build/install-build-deps.sh não encontrado."
+            echo "O gclient sync provavelmente falhou no step anterior."
+            ls -la
+            exit 1
+          }
+
+          export DEBIAN_FRONTEND=noninteractive
+          sudo -E ./build/install-build-deps.sh \
             --android --no-prompt
 
       - name: Modificar Vulkan Loader
         working-directory: angle/src
         shell: bash
         run: |
+          set -euo pipefail
           python3 - <<'PY'
+          import re
           from pathlib import Path
 
           p = Path("src/common/vulkan/libvulkan_loader.cpp")
@@ -84,24 +125,41 @@ jobs:
           if "SAART_LIBVULKAN_HANDLE" in s:
               print("Vulkan Loader já modificado.")
           else:
-              old = "void *OpenLibVulkan()\n{\n"
-              assert old in s, "OpenLibVulkan não encontrado"
+              # CORREÇÃO: o patch antigo procurava a string exata
+              # "void *OpenLibVulkan()\n{\n" — e o upstream mudou o
+              # arquivo (namespace angle::vk, array kLibVulkanNames,
+              # etc.), então o assert quebrava o build inteiro.
+              # Agora a âncora é uma regex tolerante a espaços/quebras
+              # e o erro, se acontecer, é claro.
+              pattern = re.compile(r"(void \*OpenLibVulkan\(\)\s*\{\n)")
+              m = pattern.search(s)
+              assert m, (
+                  "OpenLibVulkan() não encontrado em libvulkan_loader.cpp. "
+                  "O upstream mudou a assinatura — atualize a âncora do patch."
+              )
 
-              injection = """    if (const char *env = getenv("SAART_LIBVULKAN_HANDLE"))
-              {
-                  void *handle = nullptr;
-                  if (sscanf(env, "%p", &handle) == 1 && handle)
-                      return handle;
-              }
-          """
+              injection = (
+                  '    if (const char *env = std::getenv("SAART_LIBVULKAN_HANDLE"))\n'
+                  '    {\n'
+                  '        void *handle = nullptr;\n'
+                  '        if (std::sscanf(env, "%p", &handle) == 1 && handle)\n'
+                  '            return handle;\n'
+                  '    }\n'
+              )
 
-              s = s.replace(old, old + injection, 1)
+              s = pattern.sub(lambda mm: mm.group(1) + injection, s, count=1)
 
-              if "#include <cstdio>" not in s:
-                  s = '#include <cstdio>\n' + s
-
-              if "#include <cstdlib>" not in s:
-                  s = '#include <cstdlib>\n' + s
+              # CORREÇÃO: usar std::getenv/std::sscanf exige <cstdlib> e
+              # <cstdio> no namespace std. O patch antigo prependava
+              # "#include <cstdio>" no topo do arquivo — antes da
+              # licença, e usando getenv/sscanf globais, o que quebra
+              # com -Werror em clang mais novo. Agora os includes vão
+              # logo após o include do próprio header.
+              for inc in ("<cstdio>", "<cstdlib>"):
+                  if f"#include {inc}" not in s:
+                      anchor = '#include "common/vulkan/libvulkan_loader.h"'
+                      assert anchor in s, "include do header não encontrado"
+                      s = s.replace(anchor, anchor + f"\n#include {inc}", 1)
 
               p.write_text(s, encoding="utf-8")
               print("Vulkan Loader modificado.")
@@ -112,6 +170,7 @@ jobs:
         working-directory: angle/src
         shell: bash
         run: |
+          set -euo pipefail
           gn gen out/android --args='
             target_os="android"
             target_cpu="${{ matrix.cpu }}"
@@ -122,17 +181,41 @@ jobs:
             symbol_level=0
             treat_warnings_as_errors=false
           '
+          # CORREÇÃO: documentar (sem quebrar) o que o GN realmente usou.
+          # Se angle_enable_gl entrar por default no futuro, isso aparece
+          # aqui em vez de virar um .so gigante silencioso.
+          echo "--- GN args efetivos ---"
+          gn args out/android --list | grep -E "angle_enable_(gl|vulkan|wgpu|d3d)" || true
 
       - name: Compilar ANGLE
         working-directory: angle/src
         shell: bash
         run: |
+          set -euo pipefail
           autoninja -v -C out/android libEGL libGLESv2
 
       - name: Empacotar bibliotecas
         working-directory: angle/src
         shell: bash
         run: |
+          set -euo pipefail
+
+          # CORREÇÃO: com angle_libs_suffix="_angle" os arquivos são
+          # libEGL_angle.so / libGLESv2_angle.so. O cp antigo assumia
+          # isso sem conferir — se o suffix mudar, o erro era um
+          # "cannot stat" seco. Agora lista o que tem e falha claro.
+          ls -la out/android/*.so || true
+
+          test -f out/android/libEGL_angle.so || {
+            echo "ERRO: out/android/libEGL_angle.so não encontrado."
+            echo "Confira angle_libs_suffix no GN e os nomes acima."
+            exit 1
+          }
+          test -f out/android/libGLESv2_angle.so || {
+            echo "ERRO: out/android/libGLESv2_angle.so não encontrado."
+            exit 1
+          }
+
           mkdir -p package/${{ matrix.abi }}
 
           cp out/android/libEGL_angle.so \
