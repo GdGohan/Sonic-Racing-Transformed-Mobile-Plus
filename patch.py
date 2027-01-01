@@ -4032,6 +4032,8 @@ edit(_M, '        pump(16);\n        poll_rotation();\n', '        pump(16);\n  
 print("patch.py: controle remoto e cursor ok")
 
 # ---- foto dos amigos na sala (LAN/VPN/Bluetooth): cada aparelho manda a sua foto, em 128x128, por um canal UDP proprio ----
+# v2: a foto fica chaveada pelo IP do peer (from.sin_addr), NAO pelo nome: nomes iguais/truncados em 15 nao colidem mais.
+# O nome do pacote vira so dica; a vaga do jogo e resolvida por nome exato -> posicao entre as vagas remotas -> foto unica (sole).
 edit(_IO, '}  // namespace lan\n', r'''
 constexpr uint16_t kPhotoPort = 45871;
 constexpr int kSide = 128, kChunk = 1024, kChunks = kSide * kSide * 3 / kChunk;  // 48 pedacos
@@ -4043,9 +4045,10 @@ struct Packet {
     uint8_t data[kChunk];
 };
 constexpr size_t kHead = sizeof(Packet) - kChunk;
-struct Photo { uint32_t hash = 0; uint64_t got = 0; std::vector<uint8_t> rgb; bool done() const { return got == (1ull << kChunks) - 1; } };
+struct Photo { uint32_t hash = 0; uint64_t got = 0; std::vector<uint8_t> rgb; std::string name; uint32_t ip = 0; bool done() const { return got == (1ull << kChunks) - 1; } };
 std::set<uint32_t> peers;            // IPs que ja mandaram pacotes do jogo (protegido por mu)
-std::map<std::string, Photo> photos;  // nome do amigo -> foto (protegido por mu)
+std::map<uint32_t, Photo> photos;       // IP do peer (sin_addr) -> foto (protegido por mu)
+std::vector<uint32_t> peer_order;       // IPs na ordem em que mandaram foto (protegido por mu)
 
 bool my_photo(std::vector<uint8_t>* rgb, uint32_t* hash) {
     const char* path = std::getenv("SAART_AVATAR");
@@ -4100,12 +4103,17 @@ void photo_thread() {
             if (p.type == 2 && h == myhash) acked[from.sin_addr.s_addr] = clock::now();
             if (p.type == 1 && p.idx < kChunks && r == (ssize_t)sizeof p) {
                 const std::string who(p.name, ::strnlen(p.name, 15));
+                uint32_t ip = from.sin_addr.s_addr;
+                if (ip == htonl(INADDR_LOOPBACK)) ip ^= (h & 0x00FFFFFFu);  // BT/loopback: separa pelo hash da foto
                 bool done;
                 {
                     std::lock_guard<std::mutex> lk(mu);
-                    if (photos.size() >= 16 && !photos.count(who)) continue;
-                    Photo& ph = photos[who];
+                    if (photos.size() >= 16 && !photos.count(ip)) continue;
+                    Photo& ph = photos[ip];
+                    if (ph.rgb.empty()) peer_order.push_back(ip);
                     if (ph.hash != h || ph.rgb.empty()) ph.hash = h, ph.got = 0, ph.rgb.assign(kSide * kSide * 3, 0);
+                    ph.name = who;
+                    ph.ip = ip;
                     std::memcpy(&ph.rgb[(size_t)p.idx * kChunk], p.data, kChunk);
                     ph.got |= 1ull << p.idx;
                     done = ph.done();
@@ -4163,21 +4171,50 @@ void note_peer(uint32_t ip) {
 
 extern "C" const uint8_t* saart_photo_override = nullptr;  // usada pelo jni.cpp no lugar do avatar.rgba
 
-// Foto do amigo em 256x256 RGBA. sole: so ha um amigo na sala, entao serve a unica foto recebida.
-extern "C" int saart_peer_photo(const char* name, int sole, uint8_t* rgba, uint32_t* hash) {
+// Foto do amigo em 256x256 RGBA, chaveada pelo IP do peer.
+// remote_index: posicao desta vaga entre as vagas remotas (0 = primeiro amigo a entrar).
+// Ordem de resolucao: 1) nome declarado no pacote bate com o nome da vaga;
+// 2) peer_order[remote_index] (cobre nome truncado/diferente); 3) sole: uma foto so.
+extern "C" int saart_peer_photo_at(const char* name, int remote_index, int sole, uint8_t* rgba, uint32_t* hash) {
     std::lock_guard<std::mutex> lk(lan::mu);
-    auto it = lan::photos.find(std::string(name).substr(0, 15));
-    if (it == lan::photos.end() && sole && lan::photos.size() == 1) it = lan::photos.begin();
-    if (it == lan::photos.end() || !it->second.done()) return 0;
-    *hash = it->second.hash;
+    const std::string want(name ? name : "");
+    const lan::Photo* found = nullptr;
+    if (!want.empty())
+        for (const auto& kv : lan::photos)
+            if (kv.second.done() && kv.second.name == want) { found = &kv.second; break; }
+    if (!found && remote_index >= 0) {
+        int idx = 0;
+        for (uint32_t ip : lan::peer_order) {
+            auto it = lan::photos.find(ip);
+            if (it == lan::photos.end()) continue;
+            if (idx == remote_index) {
+                if (it->second.done()) {
+                    found = &it->second;
+                    std::fprintf(stderr, "[foto] vaga remota %d resolvida por posicao (ip %08x, nome pacote '%s', nome vaga '%s')\n",
+                                 remote_index, ip, it->second.name.c_str(), want.c_str());
+                }
+                break;
+            }
+            idx++;
+        }
+    }
+    if (!found && sole && lan::photos.size() == 1) {
+        const auto& kv = *lan::photos.begin();
+        if (kv.second.done()) found = &kv.second;
+    }
+    if (!found) return 0;
+    *hash = found->hash;
     if (rgba)
         for (int y = 0; y < 256; y++)
             for (int x = 0; x < 256; x++) {
-                const uint8_t* s = &it->second.rgb[(size_t)((y / 2) * lan::kSide + x / 2) * 3];
+                const uint8_t* s = &found->rgb[(size_t)((y / 2) * lan::kSide + x / 2) * 3];
                 uint8_t* d = rgba + (size_t)(y * 256 + x) * 4;
                 d[0] = s[0], d[1] = s[1], d[2] = s[2], d[3] = 255;
             }
     return 1;
+}
+extern "C" int saart_peer_photo(const char* name, int sole, uint8_t* rgba, uint32_t* hash) {
+    return saart_peer_photo_at(name, -1, sole, rgba, hash);
 }
 namespace lan {
 }  // namespace lan
@@ -4204,13 +4241,19 @@ uint32_t friend_picture(CPUState* c, uint32_t slot) {
     const uint32_t p = guest_invoke(c, 0x00562cfc, {slot});  // Network_LobbyGetPlayerName
     if (!p) return 0;
     const std::string name(reinterpret_cast<const char*>(g_guest_mem + p), ::strnlen(reinterpret_cast<const char*>(g_guest_mem + p), 15));
-    int players = 0;
+    int players = 0, remote_index = -1;
     for (uint32_t i = 0; i < 4; ++i) {
         const uint32_t q = guest_invoke(c, 0x00562cfc, {i});
-        players += q && g_guest_mem[q] != 0;
+        const bool filled = q && g_guest_mem[q] != 0;
+        const bool mine = filled && guest_invoke(c, 0x00562e9c, {i}) != 0;  // Network_LobbyIsLocal
+        players += filled;
+        if (filled && !mine) {
+            remote_index++;
+            if (i == slot) break;
+        }
     }
     uint32_t hash = 0;
-    if (!saart_peer_photo(name.c_str(), players == 2, nullptr, &hash)) return 0;
+    if (!saart_peer_photo_at(name.c_str(), remote_index, players == 2, nullptr, &hash)) return 0;
     static std::map<uint32_t, uint32_t> made;  // hash da foto -> SlTexture*
     auto it = made.find(hash);
     if (it != made.end()) return it->second;
@@ -4220,7 +4263,7 @@ uint32_t friend_picture(CPUState* c, uint32_t slot) {
     g_guest_mem[fake + 0x9c] = 0;  // nao liberar a textura do jogador local
     std::memset(g_guest_mem + fake + 0x98, 0, 4);
     std::vector<uint8_t> rgba(256 * 256 * 4);
-    saart_peer_photo(name.c_str(), players == 2, rgba.data(), &hash);
+    saart_peer_photo_at(name.c_str(), remote_index, players == 2, rgba.data(), &hash);
     const uint32_t mine = g_user;
     saart_photo_override = rgba.data();
     guest_invoke(c, 0x003fa59c, {fake});
@@ -4244,5 +4287,6 @@ if "saart_peer_photo(const char*" not in _s:
     # declaracoes globais, antes do primeiro namespace do arquivo
     _i = _s.index("namespace")
     _p.write_text(_s[:_i] + '#include <map>\nextern "C" const uint8_t* saart_photo_override;\n'
-                  'extern "C" int saart_peer_photo(const char* name, int sole, uint8_t* rgba, uint32_t* hash);\n\n' + _s[_i:])
+                  'extern "C" int saart_peer_photo(const char* name, int sole, uint8_t* rgba, uint32_t* hash);\n'
+                  'extern "C" int saart_peer_photo_at(const char* name, int remote_index, int sole, uint8_t* rgba, uint32_t* hash);\n\n' + _s[_i:])
 print("patch.py: foto dos amigos na sala ok")
