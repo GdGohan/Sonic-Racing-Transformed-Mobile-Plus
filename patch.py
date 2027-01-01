@@ -4290,3 +4290,69 @@ if "saart_peer_photo(const char*" not in _s:
                   'extern "C" int saart_peer_photo(const char* name, int sole, uint8_t* rgba, uint32_t* hash);\n'
                   'extern "C" int saart_peer_photo_at(const char* name, int remote_index, int sole, uint8_t* rgba, uint32_t* hash);\n\n' + _s[_i:])
 print("patch.py: foto dos amigos na sala ok")
+
+# ---- v3: a SUA vaga na sala (host sozinho): nome e foto ----
+# Sintoma (relato do dono): criando a sala e sozinho nela, a vaga 1
+# continua "Player 1" e sem foto. Duas causas no caminho local:
+# 1) NOME: a sala desenha o nome via Network_LobbyGetPlayerName(vaga)
+#    (0x00562cfc). O hook atual (net_local_name, NetLocals::GetName)
+#    so troca o texto guardado no registro interno
+#    (self + i*0x70 + 0x10) quando ele comeca com "Player" -- mas a
+#    vaga local guarda "Player 1", e a copia que a sala le nao e esse
+#    registro. Resultado: "Player 1" intacto na sala (a corrida usa
+#    race_player_name e funciona). Correcao: hook tambem em
+#    LobbyGetPlayerName; se a vaga e local (LobbyIsLocal) e o texto
+#    comeca com "Player", substitui por SAART_NAME (ate 15 letras,
+#    igual ao license_name). Nome de amigo nunca e tocado.
+# 2) FOTO: lobby_picture so devolve g_my_picture quando
+#    CreateProfilePicture (0x003fa59c) ja rodou uma vez e guardou a
+#    textura em self+0x98. Sozinho na sala, esse caminho pode nunca
+#    disparar antes da tela desenhar (o jogo so cria a foto no cartao
+#    de licenca). Correcao: se a vaga e local, nao ha textura ainda,
+#    mas ja conhecemos o SumoUser_Platform local (g_user, guardado em
+#    picture_created), forca CreateProfilePicture(g_user) na hora --
+#    ela chama GetProfilePicture no jni.cpp, que le o avatar.rgba --
+#    e devolve a textura recem-criada. Sem avatar.rgba, a chamada
+#    devolve 0 e o comportamento antigo (vazio) e mantido.
+#    So roda uma vez: depois disso g_my_picture != 0.
+_ov.write_text(_ov.read_text().rstrip("\n") + "\n0x00562cfc        _Z26Network_LobbyGetPlayerNamej        nome da sua vaga na sala\n")
+edit(_MT, "void fn_004c34d0_orig(CPUState* c);\n",
+     "void fn_00562cfc_orig(CPUState* c);\nextern void (*override_fn_00562cfc)(CPUState* c);\n"
+     "void fn_004c34d0_orig(CPUState* c);\n")
+edit(_MT, "    if (local && g_my_picture) {\n        c->r[0] = g_my_picture;\n        c->r[15] = lr;\n        return;\n    }\n",
+     '''    if (local && !g_my_picture && g_user) {
+        // sozinho na sala: CreateProfilePicture ainda nao rodou (ela so
+        // roda no cartao de licenca); forca agora a partir do usuario local
+        guest_invoke(c, 0x003fa59c, {g_user});
+        host_log("[foto] vaga local: textura forcada " + std::to_string(g_my_picture) + "\\n");
+    }
+    if (local && g_my_picture) {
+        c->r[0] = g_my_picture;
+        c->r[15] = lr;
+        return;
+    }
+''')
+edit(_MT, "void lobby_picture(CPUState* c) {",
+     r'''void lobby_name(CPUState* c) {  // Network_LobbyGetPlayerName(vaga) -> const char*
+    const uint32_t slot = c->r[0], lr = c->r[14];
+    fn_00562cfc_orig(c);
+    if (guest_invoke(c, 0x00562e9c, {slot}))  // Network_LobbyIsLocal: so a sua vaga
+        license_name(c->r[0], "Player");
+    c->r[15] = lr;
+}
+void lobby_picture(CPUState* c) {''')
+edit(_MT, "    override_fn_00562dd0 = lobby_picture;\n",
+     "    override_fn_00562dd0 = lobby_picture;\n    override_fn_00562cfc = lobby_name;\n")
+edit(_MT, "    if (!saart_photo_override) g_user = self, g_my_picture = ld32(self + 0x98);\n",
+     '''    if (!saart_photo_override) {
+        g_user = self;
+        g_my_picture = ld32(self + 0x98);
+        if (!g_my_picture) g_my_picture = ld32(self + 0x88);  // offset do patch original
+    }
+''')
+edit(_MT, '        guest_invoke(c, 0x003fa59c, {g_user});\n',
+     '''        guest_invoke(c, 0x003fa59c, {g_user});
+        if (!g_my_picture) g_my_picture = ld32(g_user + 0x98);
+        if (!g_my_picture) g_my_picture = ld32(g_user + 0x88);
+''')
+print("patch.py: v3 nome/foto da vaga local (host sozinho) ok")
