@@ -90,24 +90,32 @@ jobs:
         run: |
           set -euo pipefail
 
-          # CORREÇÃO (2 problemas):
-          # 1) Em ubuntu-22.04 o script é suportado, mas ele chama apt-get
-          #    e pode travar esperando input ou falhar em pacotes que a
-          #    imagem já removeu. --no-prompt continua, mas adiciono
-          #    DEBIAN_FRONTEND=noninteractive por segurança.
-          # 2) O path angle/src/build só existe DEPOIS do gclient sync
-          #    (é o checkout do chromium/src/build via DEPS). Se o sync
-          #    de cima falhar, esse step quebrava com "No such file"
-          #    confuso. O `test -f` dá um erro claro.
-          test -f ./build/install-build-deps.sh || {
-            echo "ERRO: build/install-build-deps.sh não encontrado."
+          # CORREÇÃO (run #16): o `fetch angle` coloca a raiz do checkout
+          # em angle/ (name="." no fetch_configs/angle.py do depot_tools)
+          # e o dep 'build' (chromium/src/build via DEPS) em angle/build,
+          # IRMÃO de angle/src/ — não dentro dele. O BUILD.gn e o .gn
+          # ficam na raiz angle/, com imports "//build/..." resolvidos a
+          # partir daí. Logo, de dentro de angle/src o caminho certo é
+          # ../build/install-build-deps.sh. O caminho antigo
+          # (./build/...) nunca existiu nesse layout: o erro era
+          # "build/install-build-deps.sh não encontrado" com o ls
+          # mostrando o conteúdo de angle/src, sem pasta build/.
+          # O DevSetup.md oficial confirma: rodar ./build/... a partir
+          # da raiz do checkout (angle/), não de angle/src.
+          # O script (wrapper .sh -> install-build-deps.py) localiza os
+          # arquivos pelo próprio diretório, então chamá-lo via ../build
+          # funciona de qualquer cwd. Suporta jammy (22.04) e noble.
+          if [ ! -f ../build/install-build-deps.sh ]; then
+            echo "ERRO: ../build/install-build-deps.sh não encontrado."
+            echo "Estrutura esperada: angle/build/install-build-deps.sh (irmão de angle/src)."
+            echo "Conteúdo de angle/ (um nível acima):"
+            ls -la ..
             echo "O gclient sync provavelmente falhou no step anterior."
-            ls -la
             exit 1
-          }
+          fi
 
           export DEBIAN_FRONTEND=noninteractive
-          sudo -E ./build/install-build-deps.sh \
+          sudo -E ../build/install-build-deps.sh \
             --android --no-prompt
 
       - name: Modificar Vulkan Loader
@@ -119,7 +127,13 @@ jobs:
           import re
           from pathlib import Path
 
-          p = Path("src/common/vulkan/libvulkan_loader.cpp")
+          # CORREÇÃO: working-directory é angle/src, e o arquivo fica em
+          # angle/src/common/vulkan/. O path antigo ("src/common/...")
+          # procurava angle/src/src/common/... — pasta que não existe.
+          # (Mesmo motivo pelo qual gn gen/autoninja rodam daqui com
+          # out/android relativo: a raiz GN é angle/, e angle/src é
+          # subpasta dela; o out/ é criado sob angle/src/out.)
+          p = Path("common/vulkan/libvulkan_loader.cpp")
           s = p.read_text(encoding="utf-8")
 
           if "SAART_LIBVULKAN_HANDLE" in s:
