@@ -1769,7 +1769,7 @@ edit("runtime/mobile_tour.cpp", "void fn_004c34d0_orig(CPUState* c);\n",
 _ov.write_text(_ov.read_text().rstrip("\n") + "\n0x00562dd0        _Z29Network_LobbyGetPlayerPicturej        foto local na sala\n"
                "0x003fa59c        _ZN17SumoUser_Platform20CreateProfilePictureEv        guarda a textura da foto\n")
 edit("runtime/mobile_tour.cpp", "void mobile_tour_install() {\n",
-     r"""uint32_t g_my_picture = 0;  // SlTexture* da foto escolhida no launcher
+     r"""uint32_t g_my_picture = 0;  // SlTexture* criado a partir da mesma foto usada na licenca
 void picture_created(CPUState* c) {  // SumoUser_Platform::CreateProfilePicture
     const uint32_t self = c->r[0], lr = c->r[14];
     fn_003fa59c_orig(c);
@@ -4196,8 +4196,8 @@ edit(_JNI, '// ---- the Java side: answers by method name ----\n',
 
 # vaga remota: cria a textura com a foto recebida, usando uma copia do objeto do usuario local
 _MT = "runtime/mobile_tour.cpp"
-edit(_MT, 'uint32_t g_my_picture = 0;  // SlTexture* da foto escolhida no launcher\n',
-     r'''uint32_t g_my_picture = 0;  // SlTexture* da foto escolhida no launcher
+edit(_MT, 'uint32_t g_my_picture = 0;  // SlTexture* criado a partir da mesma foto usada na licenca\n',
+     r'''uint32_t g_my_picture = 0;  // SlTexture* criado a partir da mesma foto usada na licenca
 uint32_t g_user = 0;        // SumoUser_Platform local
 uint32_t friend_picture(CPUState* c, uint32_t slot) {
     if (!g_user) return 0;
@@ -4214,11 +4214,11 @@ uint32_t friend_picture(CPUState* c, uint32_t slot) {
     static std::map<uint32_t, uint32_t> made;  // hash da foto -> SlTexture*
     auto it = made.find(hash);
     if (it != made.end()) return it->second;
-    const uint32_t fake = guest_malloc(0x200);  // fica alocado: o jogo guarda o ponteiro
+    const uint32_t fake = guest_malloc(0x200);  // objeto temporario; o jogo conserva a textura
     if (!fake) return 0;
     std::memcpy(g_guest_mem + fake, g_guest_mem + g_user, 0x200);
     g_guest_mem[fake + 0x9c] = 0;  // nao liberar a textura do jogador local
-    std::memset(g_guest_mem + fake + 0x88, 0, 4);
+    std::memset(g_guest_mem + fake + 0x98, 0, 4);
     std::vector<uint8_t> rgba(256 * 256 * 4);
     saart_peer_photo(name.c_str(), players == 2, rgba.data(), &hash);
     const uint32_t mine = g_user;
@@ -4226,14 +4226,14 @@ uint32_t friend_picture(CPUState* c, uint32_t slot) {
     guest_invoke(c, 0x003fa59c, {fake});
     saart_photo_override = nullptr;
     g_user = mine;
-    const uint32_t tex = ld32(fake + 0x88);
+    const uint32_t tex = ld32(fake + 0x98);
     host_log("[foto] textura do amigo " + name + " " + std::to_string(tex) + "\n");
     if (tex) made[hash] = tex;
     return tex;
 }
 ''')
 edit(_MT, '    fn_003fa59c_orig(c);\n    g_my_picture = ld32(self + 0x88);\n',
-     '    fn_003fa59c_orig(c);\n    if (!saart_photo_override) g_user = self, g_my_picture = ld32(self + 0x88);\n')
+     '    fn_003fa59c_orig(c);\n    if (!saart_photo_override) g_user = self, g_my_picture = ld32(self + 0x98);\n')
 edit(_MT, '    c->r[0] = slot;\n    c->r[14] = lr;\n    fn_00562dd0_orig(c);\n',
      '    if (!local) {\n        const CPUState saved = *c;\n        const uint32_t tex = friend_picture(c, slot);\n        *c = saved;\n'
      '        if (tex) {\n            c->r[0] = tex;\n            c->r[15] = lr;\n            return;\n        }\n    }\n'
