@@ -359,37 +359,32 @@ int keycode_for_vk(WPARAM vk) {
 """)
     edit(_DW, "        bool axis_key = w == 'A' || w == 'D' || w == 'W' || w == 'S';\n",
          "        bool axis_key = w == 'A' || w == 'D' || is_bound(w);\n")
-    # ---- controle XInput (Xbox 360 etc.): so A e B funcionavam ----
-    # O front end do Windows lia o controle mas nunca avisava o jogo (gl_set_gamepad_connected): ele ficava no modo
-    # toque e nao lia o gamepad na corrida. Agora faz como o iOS: avisa, cursor nos menus e gatilhos tambem como L2/R2.
-    edit(_DW, '#include "android/android.h"\n', '#include "android/android.h"\n#include "pad_cursor.h"\n')
+    # ---- gamepad sempre ligado no Windows: o teclado e o controle XInput (Xbox 360 etc.) valem como um so ----
+    # O front end lia os dois mas nunca avisava o jogo (gl_set_gamepad_connected): ele ficava no modo toque e nao
+    # lia o gamepad na corrida. Agora faz como o iOS: avisa, cursor nos menus e gatilhos tambem como L2/R2.
+    edit(_DW, '#include "android/android.h"\n', '#include "android/android.h"\n#include "host_config.h"\n#include "pad_cursor.h"\n')
     edit(_DW, "    kButtonX = 99, kButtonY = 100, kButtonL1 = 102, kButtonR1 = 103, kButtonStart = 108, kButtonSelect = 109,\n",
          "    kButtonX = 99, kButtonY = 100, kButtonL1 = 102, kButtonR1 = 103, kButtonStart = 108, kButtonSelect = 109,\n"
          "    kButtonL2 = 104, kButtonR2 = 105,\n")
+    edit(_DW, "    now.keys.insert(g_xpad.keys.begin(), g_xpad.keys.end());\n",
+         """    now.keys.insert(g_xpad.keys.begin(), g_xpad.keys.end());
+    if (now.axes[kAxisLTrigger] > 0.3f) now.keys.insert(kButtonL2);
+    if (now.axes[kAxisRTrigger] > 0.3f) now.keys.insert(kButtonR2);
+    // menus: setas / analogico esquerdo movem um cursor e o A toca onde ele esta (na corrida nao muda nada)
+    bool a_button = now.keys.count(kButtonA) != 0;
+    guest::pad_cursor_update(GetTickCount64() / 1000.0, guest::host_config().gamepad, &now.axes[kAxisX], &now.axes[kAxisY], &a_button);
+    if (!a_button) now.keys.erase(kButtonA);
+""")
     # procura o controle nas 4 portas (nem sempre ele e o jogador 1)
     edit(_DW, "    connected = g_xinput_get_state(0, &st) == 0;\n",
          """    static DWORD slot = 0;
     connected = connected && g_xinput_get_state(slot, &st) == 0;
     for (DWORD i = 0; i < 4 && !connected; ++i)
         if (g_xinput_get_state(i, &st) == 0) slot = i, connected = true;
-    guest::gl_set_gamepad_connected(connected);
-    const double now = GetTickCount64() / 1000.0;
-    if (!connected) {  // solta o toque do cursor se o controle saiu no meio
-        float sx = 0, sy = 0;
-        bool a = false;
-        guest::pad_cursor_update(now, false, &sx, &sy, &a);
-    }
 """)
-    edit(_DW, "        const struct { WORD bit; int key; } map[] = {\n",
-         """        // menus: o analogico esquerdo move um cursor e o A toca onde ele esta (na corrida nao muda nada)
-        bool a_button = (x.buttons & 0x1000) != 0;
-        guest::pad_cursor_update(now, true, &p.axes[kAxisX], &p.axes[kAxisY], &a_button);
-        if (a_button) p.keys.insert(kButtonA);
-        if (p.axes[kAxisLTrigger] > 0.3f) p.keys.insert(kButtonL2);
-        if (p.axes[kAxisRTrigger] > 0.3f) p.keys.insert(kButtonR2);
-        const struct { WORD bit; int key; } map[] = {
-""")
-    edit(_DW, "            {0x1000, kButtonA}, {0x2000, kButtonB}", "            /* A acima */ {0x2000, kButtonB}")
+    # ligado mesmo sem controle (teclado); --no-gamepad volta ao modo toque
+    edit(_DW, "    poll_xinput();\n    flush_pad();\n",
+         "    guest::gl_set_gamepad_connected(guest::host_config().gamepad);\n    poll_xinput();\n    flush_pad();\n")
     edit(_DW, "        SetCapture(h);\n        g_mouse_down = true;\n",
          "        guest::pad_cursor_finger();\n        SetCapture(h);\n        g_mouse_down = true;\n")
     print("patch.py: Windows (launcher, tela cheia e idioma) ok")
