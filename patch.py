@@ -90,7 +90,22 @@ if PLATFORM == "windows":
         const char* lib = "original/lib/armeabi-v7a/libASN_App_Android_10_Unity.so";
         std::string why;
         if (!fs::exists(lib) && !app::zip_extract("original/game.apk", "lib/armeabi-v7a/libASN_App_Android_10_Unity.so", lib, &why)) {
-            MessageBoxA(nullptr, "Coloque o game.apk na pasta original e o .obb em original\\obb.", "SASRT", MB_ICONERROR);
+            // sem nome fixo: pede o game.apk no explorador (filter .apk)
+            OPENFILENAMEA ofn{sizeof(ofn)};
+            char apkpath[MAX_PATH] = "original\\game.apk";
+            ofn.hwndOwner = nullptr; ofn.lpstrFile = apkpath; ofn.nMaxFile = MAX_PATH;
+            ofn.lpstrFilter = "APK do jogo (*.apk)\0*.apk\0Todos os arquivos (*.*)\0*.*\0";
+            ofn.lpstrTitle = "Selecione o game.apk";
+            ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST;
+            if (!GetOpenFileNameA(&ofn) || !app::zip_extract(apkpath, "lib/armeabi-v7a/libASN_App_Android_10_Unity.so", lib, &why)) {
+                MessageBoxA(nullptr, "Selecione o game.apk do Sonic & All-Stars Racing Transformed.", "SASRT", MB_ICONERROR);
+                return 1;
+            }
+            std::error_code ec2;
+            fs::copy_file(apkpath, "original/game.apk", fs::copy_options::overwrite_existing, ec2);
+        }
+        if (!fs::exists(lib)) {
+            MessageBoxA(nullptr, "Nao foi possivel extrair a lib do jogo do game.apk selecionado.", "SASRT", MB_ICONERROR);
             return 1;
         }
         std::freopen("log.txt", "w", stderr);
@@ -122,6 +137,26 @@ if PLATFORM == "windows":
         for (auto& l : langs)
             if (code == l[0]) { _putenv_s("SAART_LANGUAGE", l[1]); _putenv_s("SAART_COUNTRY", l[2]); }
         if (plus && fs::exists("original/SAARTplus.zip")) guest::host_config().addon_file = "original/SAARTplus.zip";
+        if (plus) {
+            // addon sem nome fixo: usa o SAARTplus.zip se existir; senao pede no explorador.
+            // Se nao selecionar nenhum, segue sem addon (o guard do setup_world_tour
+            // roda o setup uma vez so e nao crasha nas planilhas mobile ausentes).
+            if (fs::exists("original/SAARTplus.zip")) {
+                guest::host_config().addon_file = "original/SAARTplus.zip";
+            } else {
+                OPENFILENAMEA ofn{sizeof(ofn)};
+                char addonpath[MAX_PATH] = "original\\SAARTplus.zip";
+                ofn.hwndOwner = nullptr; ofn.lpstrFile = addonpath; ofn.nMaxFile = MAX_PATH;
+                ofn.lpstrFilter = "Addon SASRT+ (*.zip)\0*.zip\0Todos os arquivos (*.*)\0*.*\0";
+                ofn.lpstrTitle = "Selecione o SAARTplus.zip (Cancelar = jogar sem o addon)";
+                ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST;
+                if (GetOpenFileNameA(&ofn)) {
+                    guest::host_config().addon_file = addonpath;
+                    std::error_code ec3;
+                    fs::copy_file(addonpath, "original/SAARTplus.zip", fs::copy_options::overwrite_existing, ec3);
+                }
+            }
+        }
         play_args = {argv[0], lib, "--run-dir", "saves", "--size", width + "x" + height, "--stubs", "saves/stubs.txt",
                      "--frames", "18446744073709551615", "--timeout", "1000000000"};
         for (auto& a : play_args) play_argv.push_back(a.data());
@@ -212,6 +247,25 @@ inline void* memmem(const void* hay, size_t hn, const void* needle, size_t nn) {
          "  string(APPEND CMAKE_CXX_FLAGS \" -include \\\"${CMAKE_SOURCE_DIR}/runtime/win_compat.h\\\"\")\n"
          "  add_link_options(-static)\n")
 
+    # selecao de arquivos usa comdlg32 (GetOpenFileNameA)
+    edit("CMakeLists.txt", "target_link_libraries(saart_run PRIVATE ole32 dbghelp psapi)",
+         "target_link_libraries(saart_run PRIVATE ole32 dbghelp psapi comdlg32)")
+
+    # crash PC mesmo COM o SAARTplus.zip: o get_worksheet devolvia o resultado
+    # de GetWorksheetByHash sem conferir -- se a planilha mobile nao esta no
+    # zip (build --single/tune, ou addon renomeado/errado), vinha ponteiro
+    # invalido e o jogo morria no strlen (guest 0x44). Agora: se a busca por
+    # hash voltar vazia, volta para a planilha normal do jogo (WTEvents/
+    # WTChapterInfo originais) em vez do ponteiro invalido. O setup roda as
+    # duas vezes, mas a segunda le as mesmas tabelas do console e o
+    # mobile_ready fica falso -- sem crash, sem Mobile Tour.
+    edit("runtime/mobile_tour.cpp",
+         '            c->r[0] = guest_invoke(c, kGetWorksheetByHash, {c->r[0], sumohash((name == "WTEvents" ? "WTEventsMobile" : "WTChapterInfoMobile"))});\n',
+         '''            uint32_t ws = guest_invoke(c, kGetWorksheetByHash, {c->r[0], sumohash((name == "WTEvents" ? "WTEventsMobile" : "WTChapterInfoMobile"))});
+            if (!ws) ws = guest_invoke(c, kGetWorksheetByHash, {c->r[0], sumohash(name.c_str())});  // planilha mobile ausente: usa a original
+            c->r[0] = ws;
+''')
+
 # iOS: o game.apk vai dentro do app (como game.pak) e e copiado para Documents/original na primeira abertura
 if PLATFORM == "ios":
     edit("platform/ios/ios_files.mm", "std::vector<std::string> organize_documents() {\n    std::vector<std::string> log;\n",
@@ -224,6 +278,21 @@ if PLATFORM == "ios":
             log.push_back("bundled game.apk copied");
     }
 ''')
+
+# fora do Android so entra a correcao acima: o resto (launcher, LAN, Bluetooth) e especifico do Android
+# ---- PC (e qualquer plataforma sem o guard): sem SASRT+ o setup do World Tour roda UMA vez so ----
+# Crash do PC (2027-01-01, saves/crash_20270101_140256.txt): sem o SAARTplus.zip,
+# addon_file fica vazio e o setup_world_tour do upstream roda DUAS vezes -- a
+# segunda com g_loading_mobile=true, pedindo as planilhas WTEventsMobile/
+# WTChapterInfoMobile ao GetWorksheet, que nao existem sem o addon. A busca
+# devolve ponteiro invalido e o jogo morre no strlen (leitura do guest 0x44,
+# thread entry 0x0034c30c, via fn_004e3e84_orig em setup_world_tour).
+# O guard que evita isso so era aplicado no bloco Android (depois do
+# sys.exit das outras plataformas), entao o Windows ficava sem ele.
+# Aplicado aqui, antes do sys.exit, vale para windows/linux/ios tambem.
+# Com o addon presente o comportamento nao muda (roda as duas vezes).
+edit("runtime/mobile_tour.cpp", "    const uint32_t lr = c->r[14];\n    fn_004e3e84_orig(c);\n",
+     "    const uint32_t lr = c->r[14];\n    if (host_config().addon_file.empty()) { fn_004e3e84_orig(c); return; }\n    fn_004e3e84_orig(c);\n")
 
 # fora do Android so entra a correcao acima: o resto (launcher, LAN, Bluetooth) e especifico do Android
 if not PLATFORM.startswith("android"):
