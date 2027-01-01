@@ -2555,6 +2555,8 @@ _java('v -> { avatar().delete(); showPhoto(); }', 'v -> { avatar().delete(); ava
 # ---- multiplayer LAN (teste): sockets UDP reais, IP da VPN e IP do amigo; so com o arquivo "lan" ----
 _IO = "runtime/guest_io.cpp"
 _LAN = r'''// LAN: so UDP/IPv4, e so quando SAART_LAN existe. Sem isso os sockets continuam desligados.
+#include <chrono>
+#include <map>
 #include <arpa/inet.h>
 #include <cerrno>
 #include <cstdlib>
@@ -2614,6 +2616,18 @@ ssize_t send(int s, const void* data, size_t n, int flags, const sockaddr_in& to
     std::vector<uint32_t> targets{INADDR_BROADCAST};
     for (const Iface& i : ifaces())
         if (i.bcast) targets.push_back(i.bcast);
+    // VPN no Android (tun) nao entrega broadcast: tambem chama cada endereco da faixa /24, 1x por segundo
+    static std::map<uint16_t, std::chrono::steady_clock::time_point> swept;
+    const auto now = std::chrono::steady_clock::now();
+    if (now - swept[to.sin_port] >= std::chrono::seconds(1)) {
+        swept[to.sin_port] = now;
+        for (const Iface& i : ifaces()) {
+            if (rank(i.name) != 0) continue;
+            const uint32_t me = ntohl(i.ip);
+            for (uint32_t h = 1; h < 255; h++)
+                if (h != (me & 255u)) targets.push_back(htonl((me & 0xFFFFFF00u) | h));
+        }
+    }
     const char* peer = std::getenv("SAART_PEER");
     in_addr a{};
     if (peer && ::inet_pton(AF_INET, peer, &a) == 1) targets.push_back(a.s_addr);
