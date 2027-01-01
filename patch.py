@@ -1681,6 +1681,90 @@ edit("runtime/overrides.cpp", "        uint32_t n = std::min(ld32(c->r[0] + kMen
 edit("runtime/overrides.cpp", "if (img != ld32(eco + kEconImage) || !lk)\n",
      "if (img != ld32(eco + kEconImage) || !lk || host_config().addon_file.empty())\n")
 
+# ---- sem SASRT+: a bolha do menu continua sendo o Daily Challenge do jogo, nao o Mobile Tour ----
+edit("runtime/overrides.cpp", "    for (uint32_t h : kDailyHidden) hide_scene_object(",
+     "    if (host_config().addon_file.empty()) return;\n    for (uint32_t h : kDailyHidden) hide_scene_object(")
+edit("runtime/overrides.cpp", "    if (c->r[1] == kDailyArea) {",
+     "    if (c->r[1] == kDailyArea && !host_config().addon_file.empty()) {")
+
+# ---- "Player 1" da corrida e da sala -> nome da licenca (escolhido no launcher) ----
+_ov = root / "tools/lift_overrides.txt"
+_ov.write_text(_ov.read_text().rstrip("\n") + "\n0x005c350c        _ZN17Race_GameTypeBase13GetPlayerNameEiPc        nome da licenca na corrida\n0x0076b288        _ZNK7SumoNet9NetLocals7GetNameEi        nome da licenca na sala\n")
+edit("runtime/mobile_tour.cpp", "void mobile_tour_install() {\n",
+     r"""void license_name(uint32_t p, const char* prefix) {
+    const char* name = std::getenv("SAART_NAME");
+    if (!p || !name || !*name) return;
+    char* out = reinterpret_cast<char*>(g_guest_mem + p);
+    if (std::strncmp(out, prefix, std::strlen(prefix)) != 0) return;
+    const size_t n = std::min<size_t>(std::strlen(name), 15);  // o jogo guarda ate 15 letras
+    std::memcpy(out, name, n);
+    out[n] = 0;
+}
+void race_player_name(CPUState* c) {  // Race_GameTypeBase::GetPlayerName(int, char*)
+    const uint32_t out = c->r[2], lr = c->r[14];
+    fn_005c350c_orig(c);
+    license_name(out, "Player 1");
+    c->r[15] = lr;
+}
+void net_local_name(CPUState* c) {  // SumoNet::NetLocals::GetName(int): o nome enviado aos outros
+    const uint32_t self = c->r[0], i = c->r[1], lr = c->r[14];
+    fn_0076b288_orig(c);
+    if (c->r[0] == self + i * 0x70 + 0x10) license_name(c->r[0], "Player");  // so o texto guardado no proprio registro
+    c->r[15] = lr;
+}
+
+void mobile_tour_install() {
+    override_fn_005c350c = race_player_name;
+    override_fn_0076b288 = net_local_name;
+""")
+edit("runtime/mobile_tour.cpp", "void fn_004c34d0_orig(CPUState* c);\n",
+     "void fn_005c350c_orig(CPUState* c);\nextern void (*override_fn_005c350c)(CPUState* c);\n"
+     "void fn_0076b288_orig(CPUState* c);\nextern void (*override_fn_0076b288)(CPUState* c);\n"
+     "void fn_004c34d0_orig(CPUState* c);\n")
+
+# ---- diagnostico [foto]: a sala em rede local passa pela busca de foto do jogo? (so registra, nao muda nada) ----
+_ov.write_text(_ov.read_text().rstrip("\n") + "\n0x007809e4        _ZN7SumoNet10NetManager19FetchProfilePicture        diagnostico da foto na sala\n"
+               "0x00771d8c        _ZN7SumoNet14NetMatchPlayer6UpdateEv        diagnostico da foto na sala\n"
+               "0x0049d8c8        _ZN9ciOSLobby21UpdateFetchingPictureEj        diagnostico da foto na sala\n")
+_FOTO = ("007809e4", "00771d8c", "0049d8c8")
+edit("runtime/mobile_tour.cpp", "void mobile_tour_install() {\n",
+     r"""void photo_fetch(CPUState* c) {  // NetManager::FetchProfilePicture(id, callback, dono)
+    static int n = 0;
+    if (n++ < 20) host_log("[foto] busca pedida: callback " + std::to_string(c->r[2]) + " dono " + std::to_string(c->r[3]) + "\n");
+    fn_007809e4_orig(c);
+    if (n <= 20) host_log("[foto] busca devolveu " + std::to_string(c->r[0]) + "\n");
+}
+void photo_player(CPUState* c) {  // NetMatchPlayer::Update: estado da foto de cada jogador
+    static uint32_t seen[16];
+    static int n = 0;
+    const uint32_t self = c->r[0];
+    bool known = false;
+    for (int i = 0; i < n; ++i) known |= seen[i] == self;
+    if (!known && n < 16) {
+        seen[n++] = self;
+        host_log("[foto] jogador " + std::to_string(self) + " estado " + std::to_string(ld32(self + 0x134)) + "\n");
+    }
+    fn_00771d8c_orig(c);
+}
+void photo_lobby(CPUState* c) {  // ciOSLobby::UpdateFetchingPicture(vaga)
+    static uint32_t seen = 0;
+    const uint32_t slot = c->r[1];
+    if (slot < 4 && !(seen & (1u << slot))) {
+        seen |= 1u << slot;
+        host_log("[foto] sala desenha a vaga " + std::to_string(slot) + "\n");
+    }
+    fn_0049d8c8_orig(c);
+}
+
+void mobile_tour_install() {
+    override_fn_007809e4 = photo_fetch;
+    override_fn_00771d8c = photo_player;
+    override_fn_0049d8c8 = photo_lobby;
+""")
+edit("runtime/mobile_tour.cpp", "void fn_004c34d0_orig(CPUState* c);\n",
+     "".join("void fn_%s_orig(CPUState* c);\nextern void (*override_fn_%s)(CPUState* c);\n" % (a, a) for a in _FOTO)
+     + "void fn_004c34d0_orig(CPUState* c);\n")
+
 # ---- teste de shaders e resolucao dentro do jogo ----
 _JV = _J  # LauncherActivity.java
 edit(_M, "void android_main(android_app* state) {", r'''namespace guest { void gl_set_frame_hook(void (*hook)(uint64_t)); void gl_set_ssao(int mode); }
