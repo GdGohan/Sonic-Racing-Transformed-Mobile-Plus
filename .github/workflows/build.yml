@@ -197,11 +197,6 @@ jobs:
           echo "Arquitetura: $ABI"
           echo "Pacote esperado: $ZIP"
 
-          if [ "$ABI" = x86_64 ]; then
-            echo "ANGLE não configurado para x86_64."
-            exit 0
-          fi
-
           if gh release download assets \
             --repo GdGohan/private-assets \
             --pattern "$ZIP" \
@@ -341,7 +336,11 @@ jobs:
           cp platform/desktop/launcher/* out/
           cp original/game.pak out/original/game.apk
           echo "Coloque aqui o .obb" > out/original/obb/COLOQUE_O_OBB_AQUI.txt
-          gh release download assets --repo GdGohan/private-assets --pattern 'libEGL.dll' --pattern 'libGLESv2.dll' --dir out || echo "sem ANGLE para Windows"
+          gh release download assets --repo GdGohan/private-assets --pattern angle-win-x64.zip --dir "$RUNNER_TEMP/angle-win"
+          7z x -y "$(cygpath "$RUNNER_TEMP")/angle-win/angle-win-x64.zip" -o"$(cygpath -w "$RUNNER_TEMP")\angle-win\dll" > /dev/null
+          find "$(cygpath "$RUNNER_TEMP")/angle-win/dll" -name '*.dll' -exec cp {} out/ \;
+          test -f out/libEGL.dll
+          test -f out/libGLESv2.dll
       - uses: actions/upload-artifact@v4
         if: matrix.platform == 'windows'
         with:
