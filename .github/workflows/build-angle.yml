@@ -1,10 +1,20 @@
-name: ANGLE Android ARM
+name: ANGLE Android ARM + Windows
 
 on:
   workflow_dispatch:
+    inputs:
+      android:
+        description: Android (armv7 e arm64)
+        type: boolean
+        default: true
+      windows:
+        description: Windows x64
+        type: boolean
+        default: true
 
 jobs:
   angle:
+    if: inputs.android
     runs-on: ubuntu-latest
     timeout-minutes: 350
 
@@ -123,4 +133,67 @@ jobs:
         with:
           name: angle-${{ matrix.abi }}
           path: angle/angle-${{ matrix.abi }}.zip
+          retention-days: 30
+
+  angle-windows:
+    if: inputs.windows
+    name: ANGLE windows-x64
+    runs-on: windows-latest
+    timeout-minutes: 350
+    env:
+      DEPOT_TOOLS_WIN_TOOLCHAIN: 0   # usa o Visual Studio do runner
+
+    defaults:
+      run:
+        shell: pwsh
+
+    steps:
+      - name: Baixar ANGLE
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          git config --global core.autocrlf false
+          git config --global core.longpaths true
+          git clone --depth 1 https://chromium.googlesource.com/chromium/tools/depot_tools.git
+          $env:PATH = "$PWD\depot_tools;$env:PATH"
+          "$PWD\depot_tools" | Out-File -Append -Encoding utf8 $env:GITHUB_PATH
+          gclient --version   # primeira execucao: instala o python/git do depot_tools
+          mkdir angle | Out-Null
+          cd angle
+          fetch --nohooks --no-history angle
+          gclient sync --no-history
+
+      - name: Gerar configuração GN
+        working-directory: angle
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          mkdir out\win -Force | Out-Null
+          @'
+          target_cpu = "x64"
+          is_debug = false
+          is_component_build = false
+          angle_enable_d3d11 = true
+          angle_enable_vulkan = false
+          symbol_level = 0
+          treat_warnings_as_errors = false
+          '@ | Set-Content out\win\args.gn -Encoding ascii
+          gn gen out/win
+
+      - name: Compilar ANGLE
+        working-directory: angle
+        run: autoninja -C out/win libEGL libGLESv2
+
+      - name: Separar DLLs
+        working-directory: angle
+        run: |
+          $ErrorActionPreference = 'Stop'
+          mkdir package | Out-Null
+          Copy-Item out\win\libEGL.dll, out\win\libGLESv2.dll package\
+          if (Test-Path out\win\d3dcompiler_47.dll) { Copy-Item out\win\d3dcompiler_47.dll package\ }
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: angle-win-x64
+          path: angle/package/*.dll
           retention-days: 30
