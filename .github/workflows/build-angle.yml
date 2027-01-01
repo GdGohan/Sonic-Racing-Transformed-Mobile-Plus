@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       android:
-        description: Android
+        description: Android (armv7 e arm64)
         type: boolean
         default: true
       windows:
@@ -28,7 +28,7 @@ jobs:
             cpu: arm64
           - abi: x86_64
             cpu: x64
-
+            
     name: ANGLE Android ${{ matrix.abi }}
 
     steps:
@@ -38,19 +38,31 @@ jobs:
             /usr/local/lib/android /opt/hostedtoolcache/CodeQL
 
       - name: Baixar ANGLE
+        shell: bash
         run: |
           git clone --depth 1 \
             https://chromium.googlesource.com/chromium/tools/depot_tools.git
 
-          echo "$PWD/depot_tools" >> "$GITHUB_PATH"
           export PATH="$PWD/depot_tools:$PATH"
+          echo "$PWD/depot_tools" >> "$GITHUB_PATH"
 
           mkdir angle
           cd angle
 
           fetch --nohooks --no-history angle
 
-          echo "target_os = ['android']" >> .gclient
+          python3 - <<'PY'
+          from pathlib import Path
+
+          p = Path(".gclient")
+          s = p.read_text(encoding="utf-8")
+
+          if "'android'" not in s and '"android"' not in s:
+              s += "\ntarget_os = ['android']\n"
+
+          p.write_text(s, encoding="utf-8")
+          PY
+
           gclient sync --no-history
 
       - name: Instalar dependências
@@ -61,6 +73,7 @@ jobs:
 
       - name: Modificar Vulkan Loader
         working-directory: angle/src
+        shell: bash
         run: |
           python3 - <<'PY'
           from pathlib import Path
@@ -68,32 +81,27 @@ jobs:
           p = Path("src/common/vulkan/libvulkan_loader.cpp")
           s = p.read_text(encoding="utf-8")
 
-          old = "void *OpenLibVulkan()\n{\n"
-
           if "SAART_LIBVULKAN_HANDLE" in s:
-              print("Loader já modificado.")
+              print("Vulkan Loader já modificado.")
           else:
+              old = "void *OpenLibVulkan()\n{\n"
               assert old in s, "OpenLibVulkan não encontrado"
 
-              injection = """
-              if (const char *env = getenv("SAART_LIBVULKAN_HANDLE"))
+              injection = """    if (const char *env = getenv("SAART_LIBVULKAN_HANDLE"))
               {
                   void *handle = nullptr;
                   if (sscanf(env, "%p", &handle) == 1 && handle)
                       return handle;
               }
-              """
+          """
 
               s = s.replace(old, old + injection, 1)
 
-              include = '#include "common/system_utils.h"'
-              assert include in s, "Include de referência não encontrado"
+              if "#include <cstdio>" not in s:
+                  s = '#include <cstdio>\n' + s
 
-              s = s.replace(
-                  include,
-                  '#include <cstdio>\n#include <cstdlib>\n' + include,
-                  1
-              )
+              if "#include <cstdlib>" not in s:
+                  s = '#include <cstdlib>\n' + s
 
               p.write_text(s, encoding="utf-8")
               print("Vulkan Loader modificado.")
@@ -102,6 +110,7 @@ jobs:
 
       - name: Gerar configuração GN
         working-directory: angle/src
+        shell: bash
         run: |
           gn gen out/android --args='
             target_os="android"
@@ -116,11 +125,13 @@ jobs:
 
       - name: Compilar ANGLE
         working-directory: angle/src
+        shell: bash
         run: |
           autoninja -v -C out/android libEGL libGLESv2
 
       - name: Empacotar bibliotecas
         working-directory: angle/src
+        shell: bash
         run: |
           mkdir -p package/${{ matrix.abi }}
 
@@ -136,7 +147,8 @@ jobs:
             ../angle-${{ matrix.abi }}.zip \
             ${{ matrix.abi }}
 
-      - uses: actions/upload-artifact@v4
+      - name: Publicar bibliotecas Android
+        uses: actions/upload-artifact@v4
         with:
           name: angle-${{ matrix.abi }}
           path: angle/src/angle-${{ matrix.abi }}.zip
@@ -150,6 +162,7 @@ jobs:
 
     env:
       DEPOT_TOOLS_WIN_TOOLCHAIN: 0
+      GYP_MSVS_VERSION: 2022
 
     defaults:
       run:
@@ -166,8 +179,10 @@ jobs:
           git clone --depth 1 `
             https://chromium.googlesource.com/chromium/tools/depot_tools.git
 
-          $env:PATH = "$PWD\depot_tools;$env:PATH"
-          "$PWD\depot_tools" | Out-File -Append -Encoding utf8 $env:GITHUB_PATH
+          $depot = "$PWD\depot_tools"
+
+          $env:PATH = "$depot;$env:PATH"
+          Add-Content -Path $env:GITHUB_PATH -Value $depot
 
           gclient --version
 
@@ -177,53 +192,51 @@ jobs:
           fetch --nohooks --no-history angle
           gclient sync --no-history
 
-      - name: Usar Windows SDK instalado
+      - name: Verificar Visual Studio e Windows SDK
         working-directory: angle/src
-        shell: python
+        shell: pwsh
         run: |
-          import pathlib
-          import re
+          $ErrorActionPreference = 'Stop'
 
-          inc = pathlib.Path(
-              r"C:\Program Files (x86)\Windows Kits\10\Include"
-          )
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
 
-          found = [
-              d.name for d in inc.glob("10.*")
-              if (d / "um" / "dcomp.h").is_file()
-              and (d / "ucrt").is_dir()
-          ]
+          if (!(Test-Path $vswhere)) {
+            throw "vswhere.exe não encontrado."
+          }
 
-          assert found, "Nenhum Windows SDK completo encontrado"
+          $vs = & $vswhere -latest -products '*' `
+            -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 `
+            -property installationPath
 
-          sdk = max(
-              found,
-              key=lambda v: tuple(map(int, v.split(".")))
-          )
+          if (!$vs) {
+            throw "Visual Studio 2022 com ferramentas C++ não encontrado."
+          }
 
-          print("SDK escolhido:", sdk)
-          print("SDKs disponíveis:", found)
+          Write-Host "Visual Studio: $vs"
 
-          for f in (
-              "build/vs_toolchain.py",
-              "build/toolchain/win/setup_toolchain.py"
-          ):
-              p = pathlib.Path(f)
+          $sdkPath = "C:\Program Files (x86)\Windows Kits\10\Include"
 
-              s, n = re.subn(
-                  r"^SDK_VERSION = '[^']+'",
-                  f"SDK_VERSION = '{sdk}'",
-                  p.read_text(encoding="utf-8"),
-                  flags=re.M
-              )
+          $sdks = Get-ChildItem $sdkPath -Directory |
+            Where-Object {
+              (Test-Path "$($_.FullName)\um\d3d11.h") -and
+              (Test-Path "$($_.FullName)\ucrt\stdio.h")
+            }
 
-              assert n == 1, f"SDK_VERSION não encontrado em {f}"
-              p.write_text(s, encoding="utf-8")
+          if (!$sdks) {
+            throw "Windows SDK não encontrado ou incompleto."
+          }
+
+          $sdks | ForEach-Object {
+            Write-Host "Windows SDK disponível: $($_.Name)"
+          }
 
       - name: Gerar configuração GN
         working-directory: angle/src
+        shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
+
+          New-Item -ItemType Directory -Force out\win | Out-Null
 
           @'
           target_os = "win"
@@ -235,34 +248,46 @@ jobs:
           angle_enable_wgpu = false
           symbol_level = 0
           treat_warnings_as_errors = false
-          '@ | Set-Content out_args.gn -Encoding ascii
-
-          New-Item -ItemType Directory -Force out\win | Out-Null
-          Move-Item -Force out_args.gn out\win\args.gn
+          '@ | Set-Content out\win\args.gn -Encoding ascii
 
           gn gen out/win
 
       - name: Compilar ANGLE
         working-directory: angle/src
+        shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+
           autoninja -v -C out/win libEGL libGLESv2
 
       - name: Separar DLLs
         working-directory: angle/src
+        shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
 
           New-Item -ItemType Directory -Force package | Out-Null
 
-          Copy-Item out\win\libEGL.dll package\
-          Copy-Item out\win\libGLESv2.dll package\
+          $files = @(
+            "out\win\libEGL.dll",
+            "out\win\libGLESv2.dll"
+          )
 
-          if (Test-Path out\win\d3dcompiler_47.dll) {
-            Copy-Item out\win\d3dcompiler_47.dll package\
+          foreach ($file in $files) {
+            if (!(Test-Path $file)) {
+              throw "Biblioteca não encontrada: $file"
+            }
+
+            Copy-Item $file package\
           }
 
-      - uses: actions/upload-artifact@v4
+          if (Test-Path "out\win\d3dcompiler_47.dll") {
+            Copy-Item "out\win\d3dcompiler_47.dll" package\
+          }
+
+      - name: Publicar DLLs Windows
+        uses: actions/upload-artifact@v4
         with:
           name: angle-win-x64
           path: angle/src/package/*.dll
