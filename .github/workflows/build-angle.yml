@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       android:
-        description: Android (armv7 e arm64)
+        description: Android
         type: boolean
         default: true
       windows:
