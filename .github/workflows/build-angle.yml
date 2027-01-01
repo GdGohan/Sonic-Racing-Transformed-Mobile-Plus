@@ -26,6 +26,8 @@ jobs:
             cpu: arm
           - abi: arm64-v8a
             cpu: arm64
+          - abi: x86_64
+            cpu: x64
 
     name: ANGLE Android ${{ matrix.abi }}
 
