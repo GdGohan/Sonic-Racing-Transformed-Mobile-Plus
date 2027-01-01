@@ -28,7 +28,7 @@ jobs:
             cpu: arm64
           - abi: x86_64
             cpu: x64
-            
+
     name: ANGLE Android ${{ matrix.abi }}
 
     steps:
@@ -157,12 +157,20 @@ jobs:
   angle-windows:
     if: inputs.windows
     name: ANGLE Windows x64
-    runs-on: windows-latest
+    # CORREÇÃO: "windows-latest" migrou silenciosamente para a imagem com
+    # Visual Studio 2026 (VS 18). Fixar a imagem evita que uma futura troca
+    # automática (ex.: VS 2027) quebre o build de novo.
+    runs-on: windows-2025-vs2026
     timeout-minutes: 350
 
     env:
+      # 0 = usar o Visual Studio instalado no runner (e não o toolchain
+      # hermético/CIPD do depot_tools). Mantido de propósito: é o caminho
+      # que o step abaixo compensa, alinhando o SDK à versão do runner.
       DEPOT_TOOLS_WIN_TOOLCHAIN: 0
-      GYP_MSVS_VERSION: 2022
+      # REMOVIDO: GYP_MSVS_VERSION: 2022
+      # O runner atual tem Visual Studio 2026 (18), não 2022. Essa variável
+      # é legada do GYP e só servia para confundir o diagnóstico.
 
     defaults:
       run:
@@ -192,7 +200,30 @@ jobs:
           fetch --nohooks --no-history angle
           gclient sync --no-history
 
-      - name: Verificar Visual Studio e Windows SDK
+      # =======================================================================
+      # CORREÇÃO PRINCIPAL
+      #
+      # Causa do erro:
+      #   O ANGLE (main) pina SDK_VERSION = '10.0.28000.0' em
+      #   build/toolchain/win/setup_toolchain.py e build/vs_toolchain.py.
+      #   No `gn gen`, ele roda vcvarsall.bat <cpu> 10.0.28000.0, o que gera
+      #   um INCLUDE apontando para
+      #     C:\Program Files (x86)\Windows Kits\10\Include\10.0.28000.0\um
+      #   Mas a imagem windows-2025-vs2026 só instala o SDK 10.0.26100.0
+      #   (Microsoft.VisualStudio.Component.Windows11SDK.26100) — o 28000
+      #   simplesmente não existe no runner. Daí o erro:
+      #     Path "...\10.0.28000.0\um" ... does not exist.
+      #
+      #   O step antigo só verificava se *algum* SDK existia (o 26100
+      #   passava), mas não conferia a versão que o ANGLE exige — por isso
+      #   ele passava e o `gn gen` quebrava logo depois.
+      #
+      # Correção: detectar o SDK mais novo realmente instalado e alinhar
+      # os dois arquivos do ANGLE (e o args.gn) a ele. O ANGLE compila sem
+      # problema contra o 26100 (foi o SDK usado por anos); o 28000 é só
+      # headers/libs mais novos, não uma dependência de API do ANGLE.
+      # =======================================================================
+      - name: Detectar Windows SDK e alinhar versão do ANGLE
         working-directory: angle/src
         shell: pwsh
         run: |
@@ -209,7 +240,7 @@ jobs:
             -property installationPath
 
           if (!$vs) {
-            throw "Visual Studio 2022 com ferramentas C++ não encontrado."
+            throw "Visual Studio com ferramentas C++ não encontrado."
           }
 
           Write-Host "Visual Studio: $vs"
@@ -220,15 +251,69 @@ jobs:
             Where-Object {
               (Test-Path "$($_.FullName)\um\d3d11.h") -and
               (Test-Path "$($_.FullName)\ucrt\stdio.h")
-            }
+            } |
+            Sort-Object Name -Descending
 
           if (!$sdks) {
-            throw "Windows SDK não encontrado ou incompleto."
+            throw "Windows SDK não encontrado ou incompleto em $sdkPath"
           }
 
           $sdks | ForEach-Object {
             Write-Host "Windows SDK disponível: $($_.Name)"
           }
+
+          # A mais nova instalada é a que o ANGLE vai usar.
+          $sdkVersion = $sdks[0].Name
+          Write-Host "SDK selecionado: $sdkVersion"
+
+          # Publica para os steps seguintes (args.gn).
+          "WINDOWS_SDK_VERSION=$sdkVersion" |
+            Add-Content -Path $env:GITHUB_ENV
+
+          # Alinha o SDK_VERSION pinado no ANGLE à versão do runner.
+          # Cobre tanto angle/src/build/... quanto angle/build/...
+          $targets = @(
+            "build\toolchain\win\setup_toolchain.py",
+            "build\vs_toolchain.py",
+            "..\build\toolchain\win\setup_toolchain.py",
+            "..\build\vs_toolchain.py"
+          )
+
+          $patched = @()
+
+          foreach ($t in $targets) {
+            if (Test-Path $t) {
+              $resolved = (Resolve-Path $t).Path
+              if ($resolved -notin $patched) {
+                $content = Get-Content $resolved -Raw
+                $newContent = $content -replace `
+                  "SDK_VERSION\s*=\s*'[^']+'",
+                  "SDK_VERSION = '$sdkVersion'"
+
+                if ($newContent -ne $content) {
+                  Set-Content $resolved $newContent -Encoding ascii -NoNewline
+                  Write-Host "SDK_VERSION alinhado em: $resolved"
+                } else {
+                  Write-Host "SDK_VERSION já alinhado (ou não encontrado) em: $resolved"
+                }
+
+                $patched += $resolved
+              }
+            }
+          }
+
+          if ($patched.Count -eq 0) {
+            throw "setup_toolchain.py / vs_toolchain.py do ANGLE não encontrados para alinhar o SDK."
+          }
+
+          # Verificação final: a pasta que o vcvarsall vai colocar no
+          # INCLUDE precisa existir.
+          $required = "$sdkPath\$sdkVersion\um"
+          if (!(Test-Path $required)) {
+            throw "Pasta obrigatória não existe: $required"
+          }
+
+          Write-Host "OK: $required existe. O gn gen deve passar."
 
       - name: Gerar configuração GN
         working-directory: angle/src
@@ -249,6 +334,14 @@ jobs:
           symbol_level = 0
           treat_warnings_as_errors = false
           '@ | Set-Content out\win\args.gn -Encoding ascii
+
+          # CORREÇÃO: declara explicitamente o SDK detectado no step
+          # anterior, em vez de deixar o GN usar o default pinado (28000).
+          Add-Content out\win\args.gn `
+            "windows_sdk_version = `"$env:WINDOWS_SDK_VERSION`""
+
+          Write-Host "--- out\win\args.gn ---"
+          Get-Content out\win\args.gn
 
           gn gen out/win
 
