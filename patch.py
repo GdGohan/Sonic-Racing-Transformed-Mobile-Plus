@@ -1765,6 +1765,45 @@ edit("runtime/mobile_tour.cpp", "void fn_004c34d0_orig(CPUState* c);\n",
      "".join("void fn_%s_orig(CPUState* c);\nextern void (*override_fn_%s)(CPUState* c);\n" % (a, a) for a in _FOTO)
      + "void fn_004c34d0_orig(CPUState* c);\n")
 
+# ---- a sua foto na vaga local da sala ----
+_ov.write_text(_ov.read_text().rstrip("\n") + "\n0x00562dd0        _Z29Network_LobbyGetPlayerPicturej        foto local na sala\n"
+               "0x003fa59c        _ZN17SumoUser_Platform20CreateProfilePictureEv        guarda a textura da foto\n")
+edit("runtime/mobile_tour.cpp", "void mobile_tour_install() {\n",
+     r"""uint32_t g_my_picture = 0;  // SlTexture* da foto escolhida no launcher
+void picture_created(CPUState* c) {  // SumoUser_Platform::CreateProfilePicture
+    const uint32_t self = c->r[0], lr = c->r[14];
+    fn_003fa59c_orig(c);
+    g_my_picture = ld32(self + 0x88);
+    host_log("[foto] textura propria " + std::to_string(g_my_picture) + "\n");
+    c->r[15] = lr;
+}
+void lobby_picture(CPUState* c) {  // Network_LobbyGetPlayerPicture(vaga) -> SlTexture*
+    const uint32_t slot = c->r[0], lr = c->r[14];
+    const bool local = guest_invoke(c, 0x00562e9c, {slot}) != 0;  // Network_LobbyIsLocal
+    static uint32_t logged = 0;
+    if (slot < 4 && !(logged & (1u << slot))) {
+        logged |= 1u << slot;
+        host_log("[foto] vaga " + std::to_string(slot) + (local ? " local" : " remota") + ", textura " + std::to_string(g_my_picture) + "\n");
+    }
+    if (local && g_my_picture) {
+        c->r[0] = g_my_picture;
+        c->r[15] = lr;
+        return;
+    }
+    c->r[0] = slot;
+    c->r[14] = lr;
+    fn_00562dd0_orig(c);
+    c->r[15] = lr;
+}
+
+void mobile_tour_install() {
+    override_fn_003fa59c = picture_created;
+    override_fn_00562dd0 = lobby_picture;
+""")
+edit("runtime/mobile_tour.cpp", "void fn_004c34d0_orig(CPUState* c);\n",
+     "".join("void fn_%s_orig(CPUState* c);\nextern void (*override_fn_%s)(CPUState* c);\n" % (a, a) for a in ("003fa59c", "00562dd0"))
+     + "void fn_004c34d0_orig(CPUState* c);\n")
+
 # ---- teste de shaders e resolucao dentro do jogo ----
 _JV = _J  # LauncherActivity.java
 edit(_M, "void android_main(android_app* state) {", r'''namespace guest { void gl_set_frame_hook(void (*hook)(uint64_t)); void gl_set_ssao(int mode); }
