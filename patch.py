@@ -4471,3 +4471,15 @@ _s = _s.replace("uint32_t friend_picture(CPUState* c, uint32_t slot) {", "std::m
 if "#include <chrono>" not in _s: _s = "#include <chrono>\n" + _s
 _p.write_text(_s)
 print("patch.py: foto persiste entre telas ok")
+
+# a textura fica em +0x88: sem zerar, a copia herda o ponteiro velho e o jogo fecha ao voltar para a sala
+_p = root / _MT
+_s = _p.read_text()
+_zero = "std::memset(g_guest_mem + fake + 0x98, 0, 4);\n"
+assert _s.count(_zero) == 2, "patch.py: copia do usuario nao encontrada"
+_s = _s.replace(_zero, _zero + "    std::memset(g_guest_mem + fake + 0x88, 0, 4);\n")
+_friend = "const uint32_t tex = ld32(fake + 0x98);\n"
+assert _s.count(_friend) == 1, "patch.py: textura do amigo nao encontrada"
+_p.write_text(_s.replace(_friend, "const uint32_t tex = ld32(fake + 0x98) ? ld32(fake + 0x98) : ld32(fake + 0x88);\n"))
+print("patch.py: copia da foto sem ponteiro velho ok")
+
