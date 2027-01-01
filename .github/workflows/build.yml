@@ -259,8 +259,8 @@ jobs:
           printf '%s\n' \
             '<adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">' \
             '  <background android:drawable="@android:color/black"/>' \
-            '  <foreground><inset android:drawable="@drawable/icon_art" android:inset="12%"/></foreground>' \
-            '  <monochrome><inset android:drawable="@drawable/icon_mono" android:inset="12%"/></monochrome>' \
+            '  <foreground><inset android:drawable="@drawable/icon_art" android:inset="16.67%"/></foreground>' \
+            '  <monochrome><inset android:drawable="@drawable/icon_mono" android:inset="16.67%"/></monochrome>' \
             '</adaptive-icon>' \
             > $RES/mipmap-anydpi-v26/ic_launcher.xml
 
