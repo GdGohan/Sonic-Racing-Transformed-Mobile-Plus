@@ -25,6 +25,34 @@ def write(rel, text):
     p.parent.mkdir(parents=True, exist_ok=True)
     p.write_text(text)
 
+# Windows: "long" tem 32 bits, entao fseek/ftell falham em arquivos acima de 2 GiB e o SAARTplus.zip (~2,6 GB)
+# nao era lido. Chamada no fim, depois de todas as mudancas no obb_overlay.cpp (o win_lan.py copia o do Android).
+def fix_large_zips():
+    p = root / "runtime/obb_overlay.cpp"
+    s = p.read_text(encoding="utf-8")
+    if "zseek(" in s or "std::fseek(" not in s:  # ja corrigido, ou o armv7 usa o proprio seek64
+        return
+    lines = s.replace("(uint64_t)std::ftell(f)", "ztell(f)").split("\n")
+    s = "\n".join(l.replace("std::fseek(", "zseek(").replace("(long)", "(uint64_t)") if "std::fseek(" in l else l for l in lines)
+    helpers = """static int zseek(std::FILE* f, uint64_t off, int whence) {
+#ifdef _WIN32
+    return _fseeki64(f, (long long)off, whence);
+#else
+    return std::fseek(f, (long)off, whence);
+#endif
+}
+static uint64_t ztell(std::FILE* f) {
+#ifdef _WIN32
+    return (uint64_t)_ftelli64(f);
+#else
+    return (uint64_t)std::ftell(f);
+#endif
+}
+
+"""
+    assert "namespace guest {\n" in s, "patch.py: obb_overlay.cpp mudou"
+    p.write_text(s.replace("namespace guest {\n", helpers + "namespace guest {\n", 1), encoding="utf-8")
+
 # plataforma: python3 patch.py <repo> [android-arm64|android-armv7|android-x86_64|ios|windows|linux]
 PLATFORM = sys.argv[2] if len(sys.argv) > 2 else "android-arm64"
 if PLATFORM not in ("android-arm64", "android-armv7", "android-x86_64", "ios", "windows", "linux"):
@@ -584,6 +612,7 @@ edit("runtime/overrides.cpp", "    invite_slot(c);\n    autorace_main_menu(c, se
 
 # fora do Android so entra a correcao acima: o resto (launcher, LAN, Bluetooth) e especifico do Android
 if not PLATFORM.startswith("android"):
+    fix_large_zips()
     print(f"patch.py: ok ({PLATFORM}, so a correcao do crash)")
     sys.exit(0)
 
@@ -4748,3 +4777,4 @@ void lobby_picture(CPUState* c) {  // Network_LobbyGetPlayerPicture(vaga) -> SlT
 _p.write_text(_s[:_a] + _new + _s[_e:])
 print("patch.py: foto da sala v4 ok")
 
+fix_large_zips()
