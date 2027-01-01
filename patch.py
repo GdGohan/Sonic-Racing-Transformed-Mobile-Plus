@@ -209,7 +209,7 @@ inline void* memmem(const void* hay, size_t hn, const void* needle, size_t nn) {
 ''')
     edit("CMakeLists.txt", "if(WIN32)\n  add_compile_definitions(_CRT_SECURE_NO_WARNINGS)\n",
          "if(WIN32)\n  add_compile_definitions(_CRT_SECURE_NO_WARNINGS)\n"
-         "  add_compile_options($<$<COMPILE_LANGUAGE:CXX>:SHELL:-include ${CMAKE_SOURCE_DIR}/runtime/win_compat.h>)\n"
+         "  string(APPEND CMAKE_CXX_FLAGS \" -include \\\"${CMAKE_SOURCE_DIR}/runtime/win_compat.h\\\"\")\n"
          "  add_link_options(-static)\n")
 
 # iOS: o game.apk vai dentro do app (como game.pak) e e copiado para Documents/original na primeira abertura
