@@ -27,7 +27,7 @@ jobs:
           - abi: arm64-v8a
             cpu: arm64
 
-    name: ANGLE ${{ matrix.abi }}
+    name: ANGLE Android ${{ matrix.abi }}
 
     steps:
       - name: Liberar espaço
@@ -40,8 +40,8 @@ jobs:
           git clone --depth 1 \
             https://chromium.googlesource.com/chromium/tools/depot_tools.git
 
-          export PATH="$PWD/depot_tools:$PATH"
           echo "$PWD/depot_tools" >> "$GITHUB_PATH"
+          export PATH="$PWD/depot_tools:$PATH"
 
           mkdir angle
           cd angle
@@ -52,49 +52,54 @@ jobs:
           gclient sync --no-history
 
       - name: Instalar dependências
-        working-directory: angle
+        working-directory: angle/src
         run: |
           sudo ./build/install-build-deps.sh \
             --android --no-prompt
 
       - name: Modificar Vulkan Loader
-        working-directory: angle
+        working-directory: angle/src
         run: |
           python3 - <<'PY'
-          import os
+          from pathlib import Path
 
-          p = "src/common/vulkan/libvulkan_loader.cpp"
-
-          s = open(p).read()
+          p = Path("src/common/vulkan/libvulkan_loader.cpp")
+          s = p.read_text(encoding="utf-8")
 
           old = "void *OpenLibVulkan()\n{\n"
 
-          assert old in s, "OpenLibVulkan não encontrado"
+          if "SAART_LIBVULKAN_HANDLE" in s:
+              print("Loader já modificado.")
+          else:
+              assert old in s, "OpenLibVulkan não encontrado"
 
-          injection = """
-          #pragma clang unsafe_buffer_usage begin
+              injection = """
               if (const char *env = getenv("SAART_LIBVULKAN_HANDLE"))
               {
                   void *handle = nullptr;
                   if (sscanf(env, "%p", &handle) == 1 && handle)
                       return handle;
               }
-          #pragma clang unsafe_buffer_usage end
-          """
+              """
 
-          s = s.replace(old, old + injection)
+              s = s.replace(old, old + injection, 1)
 
-          s = s.replace(
-              '#include "common/system_utils.h"',
-              '#include <cstdio>\n#include <cstdlib>\n'
-              '#include "common/system_utils.h"'
-          )
+              include = '#include "common/system_utils.h"'
+              assert include in s, "Include de referência não encontrado"
 
-          open(p, "w").write(s)
+              s = s.replace(
+                  include,
+                  '#include <cstdio>\n#include <cstdlib>\n' + include,
+                  1
+              )
+
+              p.write_text(s, encoding="utf-8")
+              print("Vulkan Loader modificado.")
+
           PY
 
       - name: Gerar configuração GN
-        working-directory: angle
+        working-directory: angle/src
         run: |
           gn gen out/android --args='
             target_os="android"
@@ -108,12 +113,12 @@ jobs:
           '
 
       - name: Compilar ANGLE
-        working-directory: angle
+        working-directory: angle/src
         run: |
-          autoninja -C out/android libEGL libGLESv2
+          autoninja -v -C out/android libEGL libGLESv2
 
       - name: Empacotar bibliotecas
-        working-directory: angle
+        working-directory: angle/src
         run: |
           mkdir -p package/${{ matrix.abi }}
 
@@ -132,16 +137,17 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: angle-${{ matrix.abi }}
-          path: angle/angle-${{ matrix.abi }}.zip
+          path: angle/src/angle-${{ matrix.abi }}.zip
           retention-days: 30
 
   angle-windows:
     if: inputs.windows
-    name: ANGLE windows-x64
+    name: ANGLE Windows x64
     runs-on: windows-latest
     timeout-minutes: 350
+
     env:
-      DEPOT_TOOLS_WIN_TOOLCHAIN: 0   # usa o Visual Studio do runner
+      DEPOT_TOOLS_WIN_TOOLCHAIN: 0
 
     defaults:
       run:
@@ -151,43 +157,74 @@ jobs:
       - name: Baixar ANGLE
         run: |
           $ErrorActionPreference = 'Stop'
-          $PSNativeCommandUseErrorActionPreference = $true
+
           git config --global core.autocrlf false
           git config --global core.longpaths true
-          git clone --depth 1 https://chromium.googlesource.com/chromium/tools/depot_tools.git
+
+          git clone --depth 1 `
+            https://chromium.googlesource.com/chromium/tools/depot_tools.git
+
           $env:PATH = "$PWD\depot_tools;$env:PATH"
           "$PWD\depot_tools" | Out-File -Append -Encoding utf8 $env:GITHUB_PATH
-          gclient --version   # primeira execucao: instala o python/git do depot_tools
-          mkdir angle | Out-Null
-          cd angle
+
+          gclient --version
+
+          New-Item -ItemType Directory -Force angle | Out-Null
+          Set-Location angle
+
           fetch --nohooks --no-history angle
           gclient sync --no-history
 
-      - name: Usar o Windows SDK instalado no runner
-        working-directory: angle
+      - name: Usar Windows SDK instalado
+        working-directory: angle/src
         shell: python
         run: |
-          import os, pathlib, re
-          inc = pathlib.Path(r"C:\Program Files (x86)\Windows Kits\10\Include")
-          found = [d.name for d in inc.glob("10.*")
-                   if (d / "um" / "dcomp.h").is_file() and (d / "ucrt").is_dir()]
-          assert found, "nenhum Windows SDK completo encontrado"
-          sdk = max(found, key=lambda v: tuple(map(int, v.split("."))))
-          print("SDK escolhido:", sdk, "| disponiveis:", found)
-          for f in ("build/vs_toolchain.py", "build/toolchain/win/setup_toolchain.py"):
+          import pathlib
+          import re
+
+          inc = pathlib.Path(
+              r"C:\Program Files (x86)\Windows Kits\10\Include"
+          )
+
+          found = [
+              d.name for d in inc.glob("10.*")
+              if (d / "um" / "dcomp.h").is_file()
+              and (d / "ucrt").is_dir()
+          ]
+
+          assert found, "Nenhum Windows SDK completo encontrado"
+
+          sdk = max(
+              found,
+              key=lambda v: tuple(map(int, v.split(".")))
+          )
+
+          print("SDK escolhido:", sdk)
+          print("SDKs disponíveis:", found)
+
+          for f in (
+              "build/vs_toolchain.py",
+              "build/toolchain/win/setup_toolchain.py"
+          ):
               p = pathlib.Path(f)
-              s, n = re.subn(r"^SDK_VERSION = '[^']+'", f"SDK_VERSION = '{sdk}'",
-                             p.read_text(encoding="utf-8"), flags=re.M)
-              assert n == 1, f
+
+              s, n = re.subn(
+                  r"^SDK_VERSION = '[^']+'",
+                  f"SDK_VERSION = '{sdk}'",
+                  p.read_text(encoding="utf-8"),
+                  flags=re.M
+              )
+
+              assert n == 1, f"SDK_VERSION não encontrado em {f}"
               p.write_text(s, encoding="utf-8")
 
       - name: Gerar configuração GN
-        working-directory: angle
+        working-directory: angle/src
         run: |
           $ErrorActionPreference = 'Stop'
-          $PSNativeCommandUseErrorActionPreference = $true
-          mkdir out\win -Force | Out-Null
+
           @'
+          target_os = "win"
           target_cpu = "x64"
           is_debug = false
           is_component_build = false
@@ -196,23 +233,35 @@ jobs:
           angle_enable_wgpu = false
           symbol_level = 0
           treat_warnings_as_errors = false
-          '@ | Set-Content out\win\args.gn -Encoding ascii
+          '@ | Set-Content out_args.gn -Encoding ascii
+
+          New-Item -ItemType Directory -Force out\win | Out-Null
+          Move-Item -Force out_args.gn out\win\args.gn
+
           gn gen out/win
 
       - name: Compilar ANGLE
-        working-directory: angle
-        run: autoninja -C out/win libEGL libGLESv2
-
-      - name: Separar DLLs
-        working-directory: angle
+        working-directory: angle/src
         run: |
           $ErrorActionPreference = 'Stop'
-          mkdir package | Out-Null
-          Copy-Item out\win\libEGL.dll, out\win\libGLESv2.dll package\
-          if (Test-Path out\win\d3dcompiler_47.dll) { Copy-Item out\win\d3dcompiler_47.dll package\ }
+          autoninja -v -C out/win libEGL libGLESv2
+
+      - name: Separar DLLs
+        working-directory: angle/src
+        run: |
+          $ErrorActionPreference = 'Stop'
+
+          New-Item -ItemType Directory -Force package | Out-Null
+
+          Copy-Item out\win\libEGL.dll package\
+          Copy-Item out\win\libGLESv2.dll package\
+
+          if (Test-Path out\win\d3dcompiler_47.dll) {
+            Copy-Item out\win\d3dcompiler_47.dll package\
+          }
 
       - uses: actions/upload-artifact@v4
         with:
           name: angle-win-x64
-          path: angle/package/*.dll
+          path: angle/src/package/*.dll
           retention-days: 30
