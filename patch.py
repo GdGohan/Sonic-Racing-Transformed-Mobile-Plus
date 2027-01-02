@@ -4979,3 +4979,41 @@ edit(_M, '    if (access((base + "/lan").c_str(), F_OK) == 0) {\n',
 edit(_J, '        box.addView(netButton);\n',
      '        box.addView(netButton);\n        toggle(box, t("Testar online do jogo", "Test in-game online"), "onlinetest");\n')
 print("patch.py: teste do online do jogo ok")
+
+# ---- nome dos amigos na sala (ate 4): a n-esima vaga remota recebe o nome do n-esimo jogador (ordem 1..4) ----
+edit(_IO, 'extern "C" int saart_peer_photo_at(const char* name, int remote_index, int sole, uint8_t* rgba, uint32_t* hash) {',
+     r'''extern "C" int saart_peer_name(int index, int remotes, char* out) {  // out com 16 bytes
+    std::lock_guard<std::mutex> lk(lan::mu);
+    if (index < 0 || index >= remotes || (int)lan::photos.size() != remotes) return 0;  // falta alguem: nao chuta
+    auto it = lan::photos.begin();  // chave = IP virtual 10.77.0.N, entao em ordem de jogador
+    std::advance(it, index);
+    if (it->second.name.empty()) return 0;
+    const std::string n = it->second.name.substr(0, 15);
+    std::memcpy(out, n.c_str(), n.size() + 1);
+    return 1;
+}
+
+extern "C" int saart_peer_photo_at(const char* name, int remote_index, int sole, uint8_t* rgba, uint32_t* hash) {''')
+_MT = "runtime/mobile_tour.cpp"
+edit(_MT, 'void lobby_name(CPUState* c) {', r'''extern "C" int saart_peer_name(int index, int remotes, char* out);
+bool g_counting_slots = false;  // a contagem abaixo chama o proprio lobby_name
+void lobby_name(CPUState* c) {''')
+edit(_MT, '        license_name(c->r[0], "Player");\n    c->r[15] = lr;',
+     '''        license_name(c->r[0], "Player");
+    else if (!g_counting_slots && c->r[0] && std::strncmp(reinterpret_cast<char*>(g_guest_mem + c->r[0]), "Player", 6) == 0) {
+        const CPUState saved = *c;
+        g_counting_slots = true;
+        int remotes = 0, index = -1;
+        for (uint32_t i = 0; i < 4; ++i) {
+            const uint32_t q = guest_invoke(c, 0x00562cfc, {i});
+            if (!q || !g_guest_mem[q] || guest_invoke(c, 0x00562e9c, {i})) continue;
+            if (i == slot) index = remotes;
+            ++remotes;
+        }
+        g_counting_slots = false;
+        *c = saved;
+        char n[16];
+        if (saart_peer_name(index, remotes, n)) std::memcpy(g_guest_mem + c->r[0], n, std::strlen(n) + 1);
+    }
+    c->r[15] = lr;''')
+print("patch.py: nome dos amigos na sala ok")
