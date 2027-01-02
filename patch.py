@@ -4774,10 +4774,181 @@ print("patch.py: foto da sala v4 ok")
 
 fix_large_zips()
 
-# ---- modo online (teste, 2 jogadores): a ponte do Bluetooth por WebSocket, no relay do Cloudflare ----
-_ONLINE_URL = "https://sasrtmp-multiplayer.siribarra02.workers.dev"
+# ---- Bluetooth: cada vaga tem o seu IP virtual ----
+# quadro jogo -> ponte: [porta origem][porta destino][de][para][dados]; ponte -> jogo: [porta origem][de][para][dados]
+edit(_IO, "d == bt_ip(3 - bt()) || d == bt_ip(255)", "(ntohl(d) >> 8) == 0x0A4D00u")
+edit(_IO, "std::vector<uint8_t> f(n + 4);", "std::vector<uint8_t> f(n + 6);")
+edit(_IO, "std::memcpy(f.data() + 4, data, n);",
+     "f[4] = (uint8_t)bt();\n        f[5] = d == INADDR_BROADCAST ? 255 : (uint8_t)(ntohl(d) & 255u);\n        std::memcpy(f.data() + 6, data, n);")
+edit(_IO, "std::vector<uint8_t> f(n + 2);", "std::vector<uint8_t> f(n + 4);")
+edit(_IO, "if (r >= 2 && from->sin_port", "if (r >= 4 && from->sin_port")
+edit(_IO, "from->sin_addr.s_addr = bt_ip(3 - bt());\n        std::memcpy(out, f.data() + 2, r - 2);\n        return r - 2;",
+     "if (f[3] != 255 && f[3] != bt()) { errno = EAGAIN; return -1; }  // e para outro jogador\n"
+     "        from->sin_addr.s_addr = bt_ip(f[2]);\n        std::memcpy(out, f.data() + 4, r - 4);\n        return r - 4;")
+edit(_M, 'strcmp(mode, "host") == 0 ? "1" : "2"', "mode[0] == 'h' ? \"1\" : mode[4] ? mode + 4 : \"2\"")
 
-edit(_J, '        static void run(Activity a, String[] cfg) {\n', r'''        static synchronized void send(java.io.OutputStream o, int op, byte[] d) throws IOException {
+
+# ---- nomes dos 4 jogadores: corrige na origem, para o proprio jogo transmitir a todos ----
+# SumoNet::NetLocals::SetupName grava o nome em +4 (LAN) ou +0xc (demais) do registro que vai para a rede;
+# o gancho antigo (GetName) so alcancava o segundo caso, entao em LAN os amigos recebiam "Player".
+_ov.write_text(_ov.read_text().rstrip("\n") + "\n0x0076b078        _ZNK7SumoNet9NetLocals9SetupNameEiRNS0_5LocalE        nome da licenca enviado aos outros\n"
+               "0x004915c4        _ZN19ciOSMultiPlayerMenu22TouchMenu_AreaReleasedEj        botao Online = Local pelo Cloudflare\n")
+_MT = "runtime/mobile_tour.cpp"
+edit(_MT, "void fn_004c34d0_orig(CPUState* c);\n",
+     "void fn_0076b078_orig(CPUState* c);\nextern void (*override_fn_0076b078)(CPUState* c);\n"
+     "void fn_004915c4_orig(CPUState* c);\nextern void (*override_fn_004915c4)(CPUState* c);\n"
+     "void fn_004c34d0_orig(CPUState* c);\n")
+edit(_MT, "void lobby_name(CPUState* c) {", r'''void net_setup_name(CPUState* c) {  // SumoNet::NetLocals::SetupName(int, Local&)
+    const uint32_t rec = c->r[2], lr = c->r[14];
+    fn_0076b078_orig(c);
+    const uint32_t at = rec + ((g_guest_mem[rec + 1] & 1) ? 4u : 0xcu);
+    const char* name = std::getenv("SAART_NAME");
+    if (name && *name && !g_guest_mem[at]) std::memcpy(g_guest_mem + at, "Player", 7);
+    license_name(at, "Player");
+    c->r[15] = lr;
+}
+void lobby_name(CPUState* c) {''')
+edit(_MT, "    override_fn_00562cfc = lobby_name;\n",
+     "    override_fn_00562cfc = lobby_name;\n    override_fn_0076b078 = net_setup_name;\n")
+
+# ---- online: o botao Online do jogo abre o mesmo fluxo do Local, com o Cloudflare como rede ----
+# fica antes de license_name para o win_lan.py nao levar ao Windows (la nao ha ponte)
+edit(_MT, "void license_name(uint32_t p, const char* prefix) {", r'''extern "C" void saart_set_online(int on);
+void multiplayer_menu_release(CPUState* c) {  // ciOSMultiPlayerMenu: 0 = Local, 1 = Online
+    if (std::getenv("SAART_LAN") && c->r[1] <= 1) {
+        saart_set_online((int)c->r[1]);
+        c->r[1] = 0;  // os dois seguem o fluxo do Local
+    }
+    fn_004915c4_orig(c);
+}
+void license_name(uint32_t p, const char* prefix) {''')
+edit(_MT, "    override_fn_0076b078 = net_setup_name;\n",
+     "    override_fn_0076b078 = net_setup_name;\n    override_fn_004915c4 = multiplayer_menu_release;\n")
+
+# quadro jogo -> ponte: [porta origem][porta destino][de 2][para 2][dados]; ponte -> jogo: sem a porta destino
+edit(_IO, "int host_fd(int guest) {", r'''constexpr uint16_t kOnlinePort = 47801;
+std::atomic<bool> g_online{false};
+bool online() { return g_online.load(); }
+uint16_t online_node() {  // numero sorteado por aparelho a cada abertura do jogo
+    static const uint16_t n = (uint16_t)(1 + std::random_device{}() % 65534u);
+    return n;
+}
+uint32_t online_ip() { return htonl(0x0A4E0000u | online_node()); }  // 10.78.x.y
+sockaddr_in online_bridge() {
+    sockaddr_in a{};
+    a.sin_family = AF_INET;
+    a.sin_port = htons(kOnlinePort);
+    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    return a;
+}
+int host_fd(int guest) {''')
+edit(_IO, "    if (bt() && (d == INADDR_BROADCAST", r'''    const bool virt = (ntohl(d) >> 16) == 0x0A4Eu;
+    if (!online() && virt) return (ssize_t)n;  // sobra de uma partida online: descarta
+    if (online() && (virt || d == INADDR_BROADCAST)) {
+        sockaddr_in me{};
+        socklen_t ml = sizeof me;
+        ::getsockname(s, (sockaddr*)&me, &ml);
+        if (!me.sin_port) {
+            sockaddr_in any{};
+            any.sin_family = AF_INET;
+            ::bind(s, (const sockaddr*)&any, sizeof any);
+            ml = sizeof me;
+            ::getsockname(s, (sockaddr*)&me, &ml);
+        }
+        std::vector<uint8_t> f(n + 8);
+        const uint16_t from = htons(online_node());
+        const uint16_t dest = d == INADDR_BROADCAST ? 0xFFFFu : htons((uint16_t)ntohl(d));
+        std::memcpy(&f[0], &me.sin_port, 2);
+        std::memcpy(&f[2], &to.sin_port, 2);
+        std::memcpy(&f[4], &from, 2);
+        std::memcpy(&f[6], &dest, 2);
+        std::memcpy(f.data() + 8, data, n);
+        const sockaddr_in br = online_bridge();
+        return ::sendto(s, f.data(), f.size(), flags, (const sockaddr*)&br, sizeof br) < 0 ? -1 : (ssize_t)n;
+    }
+    if (bt() && (d == INADDR_BROADCAST''')
+edit(_IO, "ssize_t recv(int s, void* out, size_t n, int flags, sockaddr_in* from, socklen_t* fl) {",
+     "ssize_t recv_lan(int s, void* out, size_t n, int flags, sockaddr_in* from, socklen_t* fl) {")
+edit(_IO, "    std::memcpy(out, f.data(), k);\n    return (ssize_t)k;\n}\n", r'''    std::memcpy(out, f.data(), k);
+    return (ssize_t)k;
+}
+ssize_t recv(int s, void* out, size_t n, int flags, sockaddr_in* from, socklen_t* fl) {
+    const uint16_t port = htons(kOnlinePort);
+    const uint32_t lo = htonl(INADDR_LOOPBACK);
+    if (!online()) {
+        const ssize_t r = recv_lan(s, out, n, flags, from, fl);
+        if (r >= 0 && from->sin_port == port && from->sin_addr.s_addr == lo) { errno = EAGAIN; return -1; }
+        return r;
+    }
+    std::vector<uint8_t> f(n + 6);
+    const ssize_t r = ::recvfrom(s, f.data(), f.size(), flags, (sockaddr*)from, fl);
+    if (r < 0) return r;
+    uint16_t who = 0, dest = 0;
+    if (r >= 6) std::memcpy(&who, &f[2], 2), std::memcpy(&dest, &f[4], 2);
+    // online so vale o que veio da ponte, de outro aparelho, para este (ou para todos)
+    if (r < 6 || from->sin_port != port || from->sin_addr.s_addr != lo || ntohs(who) == online_node() ||
+        (dest != 0xFFFFu && ntohs(dest) != online_node())) { errno = EAGAIN; return -1; }
+    std::memcpy(&from->sin_port, f.data(), 2);
+    from->sin_addr.s_addr = htonl(0x0A4E0000u | ntohs(who));
+    std::memcpy(out, f.data() + 6, r - 6);
+    return r - 6;
+}
+''')
+edit(_IO, "    if (lan::bt()) return lan::bt_ip(lan::bt());\n",
+     "    if (lan::online()) return lan::online_ip();\n    if (lan::bt()) return lan::bt_ip(lan::bt());\n")
+edit(_IO, "            if (lan::bt()) a.sin_addr.s_addr = INADDR_ANY;",
+     "            if (lan::online() || (ntohl(a.sin_addr.s_addr) >> 16) == 0x0A4Eu) a.sin_addr.s_addr = INADDR_ANY;\n"
+     "            if (lan::bt()) a.sin_addr.s_addr = INADDR_ANY;")
+edit(_IO, "(bt() && ip == bt_ip(bt()))", "(bt() && ip == bt_ip(bt())) || ip == online_ip()")
+edit(_IO, 'extern "C" uint32_t saart_lan_ip() {', r'''extern "C" void saart_set_online(int on) {  // avisa a ponte Java: 1 = conectar, 0 = desconectar
+    lan::g_online = on != 0;
+    const int s = ::socket(AF_INET, SOCK_DGRAM, 0);
+    if (s >= 0) {
+        const uint8_t msg = on ? 1 : 0;
+        const sockaddr_in br = lan::online_bridge();
+        ::sendto(s, &msg, 1, 0, (const sockaddr*)&br, sizeof br);
+        ::close(s);
+    }
+    std::fprintf(stderr, "[multiplayer] %s\n", on ? "online (Cloudflare)" : "local");
+}
+
+extern "C" uint32_t saart_lan_ip() {''')
+edit(_IO, '#include <cerrno>\n', '#include <atomic>\n#include <random>\n#include <cerrno>\n')
+
+_ONLINE_URL = "https://sasrtmp-multiplayer.siribarra02.workers.dev"
+edit(_J, '    public static class Game extends android.app.NativeActivity {\n', r'''    // ponte online: so repassa os datagramas do jogo para uma sala unica no Cloudflare
+    static final class OnlineBridge {
+        static final String DEFAULT = "__URL__";
+        static final String ROOM = "SASRT";
+        private static boolean started;
+        private static volatile boolean wanted;
+        private static volatile java.net.Socket socket;
+
+        static synchronized void start(final Activity a) {
+            if (started || !new File(a.getExternalFilesDir(null), "lan").exists()) return;
+            started = true;
+            new Thread(() -> run(a)).start();
+        }
+
+        static String server(Activity a) {
+            try (java.io.BufferedReader r = new java.io.BufferedReader(new java.io.FileReader(
+                    new File(a.getExternalFilesDir(null), "online_server.txt")))) {
+                String s = r.readLine().trim();
+                if (!s.isEmpty()) return s.contains("://") ? s : "https://" + s;
+            } catch (Exception e) { /* usa o padrao */ }
+            return DEFAULT;
+        }
+
+        static void toast(final Activity a, final String s) {
+            a.runOnUiThread(() -> android.widget.Toast.makeText(a, s, android.widget.Toast.LENGTH_LONG).show());
+        }
+
+        static void close() {
+            final java.net.Socket s = socket;
+            if (s != null) try { s.close(); } catch (IOException e) { /* ja fechado */ }
+        }
+
+        static synchronized void send(java.io.OutputStream o, int op, byte[] d) throws IOException {
             java.io.ByteArrayOutputStream b = new java.io.ByteArrayOutputStream();
             b.write(0x80 | op);
             if (d.length < 126) b.write(0x80 | d.length);
@@ -4800,220 +4971,146 @@ edit(_J, '        static void run(Activity a, String[] cfg) {\n', r'''        st
             return s.toString();
         }
 
-        // cfg = host|join ws SERVIDOR SALA
-        static void online(Activity a, String[] cfg, java.util.concurrent.BlockingQueue<byte[]> out,
+        static void run(final Activity a) {
+            final java.util.concurrent.ArrayBlockingQueue<byte[]> out = new java.util.concurrent.ArrayBlockingQueue<>(256);
+            try {
+                final java.net.InetAddress lo = java.net.InetAddress.getByName("127.0.0.1");
+                final java.net.DatagramSocket udp = new java.net.DatagramSocket(47801, lo);
+                new Thread(() -> {  // jogo -> fila; 1 byte e o liga/desliga
+                    byte[] buf = new byte[65535];
+                    try {
+                        while (true) {
+                            java.net.DatagramPacket p = new java.net.DatagramPacket(buf, buf.length);
+                            udp.receive(p);
+                            if (p.getLength() == 1) {
+                                synchronized (OnlineBridge.class) { wanted = buf[0] == 1; OnlineBridge.class.notifyAll(); }
+                                if (!wanted) close();
+                            } else if (wanted) {
+                                out.offer(java.util.Arrays.copyOf(buf, p.getLength()));
+                            }
+                        }
+                    } catch (IOException e) { android.util.Log.w("saart-online", e); }
+                }).start();
+                while (true) {
+                    synchronized (OnlineBridge.class) { while (!wanted) OnlineBridge.class.wait(); }
+                    session(a, out, udp, lo);
+                    if (wanted) Thread.sleep(3000);  // tenta de novo
+                }
+            } catch (Exception e) {
+                android.util.Log.e("saart-online", "ponte parou", e);
+                toast(a, "Online: " + e.getMessage());
+            }
+        }
+
+        static java.net.Socket open(String host, int port) throws IOException {
+            javax.net.ssl.SSLSocket s = (javax.net.ssl.SSLSocket) javax.net.ssl.SSLSocketFactory.getDefault().createSocket();
+            try {
+                s.connect(new java.net.InetSocketAddress(host, port), 15000);
+                s.setSoTimeout(15000);
+                s.startHandshake();
+                if (!javax.net.ssl.HttpsURLConnection.getDefaultHostnameVerifier().verify(host, s.getSession()))
+                    throw new IOException("certificado invalido");
+            } catch (IOException e) { s.close(); throw e; }
+            return s;
+        }
+
+        static void session(Activity a, java.util.concurrent.BlockingQueue<byte[]> queue,
                 java.net.DatagramSocket udp, java.net.InetAddress lo) throws InterruptedException {
-            while (true) {
-                Thread writer = null;
-                try {
-                    java.net.URL u = new java.net.URL(cfg[2]);
-                    try (javax.net.ssl.SSLSocket s = (javax.net.ssl.SSLSocket) javax.net.ssl.SSLSocketFactory
-                            .getDefault().createSocket(u.getHost(), u.getPort() < 0 ? 443 : u.getPort())) {
-                        s.setSoTimeout(15000);
-                        s.startHandshake();
-                        if (!javax.net.ssl.HttpsURLConnection.getDefaultHostnameVerifier().verify(u.getHost(), s.getSession()))
-                            throw new IOException("certificado invalido");
-                        final java.io.OutputStream o = s.getOutputStream();
-                        o.write(("GET /sala/" + cfg[3] + "?papel=" + cfg[0] + " HTTP/1.1\r\nHost: " + u.getHost()
-                                + "\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\n"
-                                + "Sec-WebSocket-Key: " + android.util.Base64.encodeToString(
-                                        java.util.UUID.randomUUID().toString().substring(0, 16).getBytes(), android.util.Base64.NO_WRAP)
-                                + "\r\n\r\n").getBytes("US-ASCII"));
-                        java.io.DataInputStream in = new java.io.DataInputStream(new java.io.BufferedInputStream(s.getInputStream()));
-                        String status = line(in);
-                        if (status.contains(" 409")) throw new IOException(cfg[0].equals("host") ? "essa sala já tem criador, toque em Entrar" : "essa sala já tem convidado");
-                        if (!status.contains(" 101")) throw new IOException(status);
-                        while (!line(in).isEmpty()) { }
-                        s.setSoTimeout(0);
-                        toast(a, "Online: sala " + cfg[3]);
-                        out.clear();
-                        writer = new Thread(() -> {
-                            try {
-                                while (true) {
-                                    byte[] f = out.poll(20, java.util.concurrent.TimeUnit.SECONDS);
-                                    if (f == null) { send(o, 9, new byte[0]); continue; }
+            Thread writer = null;
+            try {
+                java.net.URL u = new java.net.URL(server(a));
+                try (java.net.Socket s = open(u.getHost(), u.getPort() < 0 ? 443 : u.getPort())) {
+                    socket = s;
+                    if (!wanted) return;
+                    final java.io.OutputStream o = s.getOutputStream();
+                    o.write(("GET /sala/" + ROOM + " HTTP/1.1\r\nHost: " + u.getHost()
+                            + "\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\n"
+                            + "Sec-WebSocket-Key: " + android.util.Base64.encodeToString(
+                                    java.util.UUID.randomUUID().toString().substring(0, 16).getBytes(), android.util.Base64.NO_WRAP)
+                            + "\r\n\r\n").getBytes("US-ASCII"));
+                    java.io.DataInputStream in = new java.io.DataInputStream(new java.io.BufferedInputStream(s.getInputStream()));
+                    String status = line(in);
+                    if (status.contains(" 409")) throw new IOException("servidor cheio");
+                    if (!status.contains(" 101")) throw new IOException(status);
+                    while (!line(in).isEmpty()) { }
+                    s.setSoTimeout(60000);
+                    toast(a, "Online: conectado");
+                    queue.clear();
+                    writer = new Thread(() -> {
+                        try {
+                            long ping = System.currentTimeMillis();
+                            while (true) {
+                                byte[] f = queue.poll(20, java.util.concurrent.TimeUnit.SECONDS);
+                                if (f != null) {
                                     byte[] m = new byte[f.length + 1];
-                                    m[0] = (byte) 255;
+                                    m[0] = (byte) 255;  // todos; cada aparelho filtra o que e seu
                                     System.arraycopy(f, 0, m, 1, f.length);
                                     send(o, 2, m);
                                 }
-                            } catch (Exception e) { /* conexao encerrada */ }
-                        });
-                        writer.start();
-                        while (true) {
-                            int op = in.readUnsignedByte() & 15;
-                            int n = in.readUnsignedByte() & 127;
-                            if (n == 126) n = in.readUnsignedShort();
-                            else if (n == 127) throw new IOException("pacote grande demais");
-                            byte[] f = new byte[n];
-                            in.readFully(f);
-                            if (op == 8) break;
-                            if (op == 9) send(o, 10, f);
-                            if (op != 2 || n < 5) continue;
-                            int port = (f[3] & 255) << 8 | (f[4] & 255);  // [origem][porta origem][porta destino]
-                            f[3] = f[1];
-                            f[4] = f[2];
-                            udp.send(new java.net.DatagramPacket(f, 3, n - 3, lo, port));
-                        }
+                                if (System.currentTimeMillis() - ping >= 20000) {
+                                    ping = System.currentTimeMillis();
+                                    send(o, 9, new byte[0]);
+                                }
+                            }
+                        } catch (Exception e) { /* conexao encerrada */ }
+                    });
+                    writer.start();
+                    while (true) {
+                        int op = in.readUnsignedByte() & 15;
+                        int n = in.readUnsignedByte() & 127;
+                        if (n == 126) n = in.readUnsignedShort();
+                        else if (n == 127) throw new IOException("pacote grande demais");
+                        byte[] f = new byte[n];
+                        in.readFully(f);
+                        if (op == 8) throw new IOException("servidor fechou");
+                        if (op == 9) send(o, 10, f);
+                        if (op != 2 || n < 9) continue;  // [origem][porta origem][porta destino][de][para][dados]
+                        int port = (f[3] & 255) << 8 | (f[4] & 255);
+                        f[3] = f[1];
+                        f[4] = f[2];
+                        udp.send(new java.net.DatagramPacket(f, 3, n - 3, lo, port));
                     }
-                } catch (Exception e) {
-                    android.util.Log.w("saart-online", e);
-                    toast(a, "Online: " + e.getMessage());
-                } finally {
-                    if (writer != null) writer.interrupt();
                 }
-                Thread.sleep(3000);
+            } catch (IOException e) {
+                android.util.Log.w("saart-online", e);
+                if (wanted) toast(a, "Online: " + e.getMessage());
+            } finally {
+                socket = null;
+                if (writer != null) writer.interrupt();
             }
         }
+    }
 
-        static void run(Activity a, String[] cfg) {
-''')
+    public static class Game extends android.app.NativeActivity {
+'''.replace("__URL__", _ONLINE_URL))
+edit(_J, '            BtBridge.start(this);\n', '            BtBridge.start(this);\n            OnlineBridge.start(this);\n')
 
-edit(_J, '                android.bluetooth.BluetoothAdapter bt = android.bluetooth.BluetoothAdapter.getDefaultAdapter();\n                android.bluetooth.BluetoothServerSocket server = null;\n',
-     '                if (cfg.length == 4 && cfg[1].equals("ws")) { online(a, cfg, out, udp, lo); return; }\n'
-     '                android.bluetooth.BluetoothAdapter bt = android.bluetooth.BluetoothAdapter.getDefaultAdapter();\n                android.bluetooth.BluetoothServerSocket server = null;\n')
-
-edit(_J, '(btFile.exists() ? t("ligado", "on")', '(btFile.exists() && onlineCfg(btFile) == null ? t("ligado", "on")')
-
+# launcher: so o endereco do servidor (o online e escolhido dentro do jogo)
+edit(_J, 't("Multiplayer LAN/VPN/Bluetooth (teste)", "LAN/VPN/Bluetooth multiplayer (test)")',
+     't("Multiplayer (Local e Online)", "Multiplayer (Local and Online)")')
 edit(_J, '        box.addView(btButton);\n', r'''        box.addView(btButton);
-        final Button netButton = new Button(this);
-        netButton.setText(onlineCfg(btFile) == null ? t("Online: desligado", "Online: off") : "Online: " + onlineCfg(btFile)[3]);
-        netButton.setOnClickListener(v -> onlineMenu(btFile, netButton));
-        box.addView(netButton);
-''')
-
-edit(_J, '    File original() {', r'''    static String[] onlineCfg(File f) {
-        try (java.io.BufferedReader r = new java.io.BufferedReader(new java.io.FileReader(f))) {
-            String[] c = r.readLine().trim().split(" ");
-            return c.length == 4 && c[1].equals("ws") ? c : null;
-        } catch (Exception e) { return null; }
-    }
-
-    void onlineMenu(final File file, final Button button) {
-        final String def = "__URL__";
-        final android.content.SharedPreferences p = getSharedPreferences("online", 0);
-        final android.widget.LinearLayout l = new android.widget.LinearLayout(this);
-        l.setOrientation(android.widget.LinearLayout.VERTICAL);
+        // restos da versao anterior: sala online salva no lugar do Bluetooth
+        new File(getExternalFilesDir(null), "onlinetest").delete();
+        try (java.io.BufferedReader r = new java.io.BufferedReader(new java.io.FileReader(btFile))) {
+            if (r.readLine().contains(" ws ") && btFile.delete()) btButton.setText(t("Bluetooth: desligado", "Bluetooth: off"));
+        } catch (Exception e) { /* sem Bluetooth salvo */ }
+        final TextView serverTitle = new TextView(this);
+        serverTitle.setText(t("Servidor online", "Online server"));
+        box.addView(serverTitle);
         final android.widget.EditText server = new android.widget.EditText(this);
-        server.setSingleLine();
-        server.setHint(t("Servidor (vazio = padrão)", "Server (empty = default)"));
-        server.setText(p.getString("server", def));
-        final android.widget.EditText room = new android.widget.EditText(this);
-        room.setSingleLine();
-        room.setHint(t("Código da sala (4 a 12 letras/números)", "Room code (4-12 letters/digits)"));
-        room.setText(p.getString("room", ""));
-        l.addView(server);
-        l.addView(room);
-        final android.content.DialogInterface.OnClickListener go = (d, which) -> {
-            String s = server.getText().toString().trim(), c = room.getText().toString().trim().toUpperCase(Locale.ROOT);
-            if (s.isEmpty()) s = def;
-            if (!s.contains("://")) s = "https://" + s;
-            if (!s.startsWith("https://") || s.contains(" ") || !c.matches("[A-Z0-9]{4,12}")) {
-                android.widget.Toast.makeText(this, t("Servidor ou código inválido", "Invalid server or code"), android.widget.Toast.LENGTH_LONG).show();
-                return;
+        server.setSingleLine(true);
+        server.setHint(OnlineBridge.DEFAULT);
+        final File serverFile = new File(getExternalFilesDir(null), "online_server.txt");
+        server.setText(OnlineBridge.server(this));
+        server.addTextChangedListener(new android.text.TextWatcher() {
+            public void beforeTextChanged(CharSequence s, int a, int b, int c) { }
+            public void onTextChanged(CharSequence s, int a, int b, int c) { }
+            public void afterTextChanged(android.text.Editable s) {
+                try (java.io.FileWriter w = new java.io.FileWriter(serverFile)) {
+                    w.write(s.toString().trim());
+                } catch (IOException e) { /* sem armazenamento */ }
             }
-            p.edit().putString("server", s).putString("room", c).apply();
-            try (java.io.FileWriter w = new java.io.FileWriter(file)) {
-                w.write((which == android.content.DialogInterface.BUTTON_POSITIVE ? "host ws " : "join ws ") + s + " " + c);
-            } catch (IOException e) { return; }
-            button.setText("Online: " + c);
-        };
-        new android.app.AlertDialog.Builder(this).setTitle("Online").setView(l)
-            .setPositiveButton(t("Criar sala", "Host"), go)
-            .setNegativeButton(t("Entrar", "Join"), go)
-            .setNeutralButton(t("Desligar", "Off"), (d, w) -> {
-                if (onlineCfg(file) != null) file.delete();
-                button.setText(t("Online: desligado", "Online: off"));
-            }).show();
-    }
-
-    File original() {'''.replace("__URL__", _ONLINE_URL))
-print("patch.py: modo online ok")
-
-# ---- online/Bluetooth: ate 4 jogadores (cada vaga tem o seu IP virtual) ----
-# quadro jogo -> ponte: [porta origem][porta destino][de][para][dados]; ponte -> jogo: [porta origem][de][para][dados]
-edit(_IO, "d == bt_ip(3 - bt()) || d == bt_ip(255)", "(ntohl(d) >> 8) == 0x0A4D00u")
-edit(_IO, "std::vector<uint8_t> f(n + 4);", "std::vector<uint8_t> f(n + 6);")
-edit(_IO, "std::memcpy(f.data() + 4, data, n);",
-     "f[4] = (uint8_t)bt();\n        f[5] = d == INADDR_BROADCAST ? 255 : (uint8_t)(ntohl(d) & 255u);\n        std::memcpy(f.data() + 6, data, n);")
-edit(_IO, "std::vector<uint8_t> f(n + 2);", "std::vector<uint8_t> f(n + 4);")
-edit(_IO, "if (r >= 2 && from->sin_port", "if (r >= 4 && from->sin_port")
-edit(_IO, "from->sin_addr.s_addr = bt_ip(3 - bt());\n        std::memcpy(out, f.data() + 2, r - 2);\n        return r - 2;",
-     "if (f[3] != 255 && f[3] != bt()) { errno = EAGAIN; return -1; }  // e para outro jogador\n"
-     "        from->sin_addr.s_addr = bt_ip(f[2]);\n        std::memcpy(out, f.data() + 4, r - 4);\n        return r - 4;")
-edit(_M, 'strcmp(mode, "host") == 0 ? "1" : "2"', "mode[0] == 'h' ? \"1\" : mode[4] ? mode + 4 : \"2\"")
-
-edit(_J, 'out.clear();\n                        writer = new Thread(() -> {\n                            try {\n                                while (true) {\n                                    byte[] f = out.poll(',
-     'out.clear();\n                        final boolean[] seen = new boolean[16];\n                        writer = new Thread(() -> {\n                            try {\n                                while (true) {\n                                    byte[] f = out.poll(')
-edit(_J, "if (op != 2 || n < 5) continue;",
-     'if (op != 2 || n < 7) continue;\n                            if (!seen[f[5] & 15]) { seen[f[5] & 15] = true; toast(a, "Online: jogador " + (f[5] & 15) + " entrou"); }')
-edit(_J, ': "essa sala já tem convidado");', ': "essa vaga já está ocupada, escolha outra");')
-
-edit(_J, '''            try (java.io.FileWriter w = new java.io.FileWriter(file)) {
-                w.write((which == android.content.DialogInterface.BUTTON_POSITIVE ? "host ws " : "join ws ") + s + " " + c);
-            } catch (IOException e) { return; }
-            button.setText("Online: " + c);
-''', '''            final String url = s, code = c;
-            final android.webkit.ValueCallback<String> save = role -> {
-                try (java.io.FileWriter w = new java.io.FileWriter(file)) {
-                    w.write(role + " ws " + url + " " + code);
-                } catch (IOException e) { return; }
-                button.setText("Online: " + code);
-            };
-            if (which == android.content.DialogInterface.BUTTON_POSITIVE) { save.onReceiveValue("host"); return; }
-            final String[] roles = {"join", "join3", "join4"};
-            new android.app.AlertDialog.Builder(this).setItems(new String[] {t("Jogador 2", "Player 2"),
-                    t("Jogador 3", "Player 3"), t("Jogador 4", "Player 4")}, (x, i) -> save.onReceiveValue(roles[i])).show();
+        });
+        box.addView(server);
 ''')
-print("patch.py: online com 4 vagas ok")
-
-# ---- teste do online do jogo: finge rede e login, so com o arquivo "onlinetest" ----
-edit("runtime/android/jni.cpp", '    if (n == "isNetworkAvailable") return 0;', r'''    if (std::getenv("SAART_ONLINE_TEST") && (n == "isNetworkAvailable" || n == "isSignedIn" || n == "isPlayerLoggedIn")) {
-        std::fprintf(stderr, "[online-teste] %s -> sim\n", n.c_str());
-        return 1;
-    }
-    if (n == "isNetworkAvailable") return 0;''')
-edit(_M, '    if (access((base + "/lan").c_str(), F_OK) == 0) {\n',
-     '    if (access((base + "/onlinetest").c_str(), F_OK) == 0) setenv("SAART_ONLINE_TEST", "1", 1);\n'
-     '    if (access((base + "/lan").c_str(), F_OK) == 0) {\n')
-edit(_J, '        box.addView(netButton);\n',
-     '        box.addView(netButton);\n        toggle(box, t("Testar online do jogo", "Test in-game online"), "onlinetest");\n')
-print("patch.py: teste do online do jogo ok")
-
-# ---- nome dos amigos na sala (ate 4): a n-esima vaga remota recebe o nome do n-esimo jogador (ordem 1..4) ----
-edit(_IO, 'extern "C" int saart_peer_photo_at(const char* name, int remote_index, int sole, uint8_t* rgba, uint32_t* hash) {',
-     r'''extern "C" int saart_peer_name(int index, int remotes, char* out) {  // out com 16 bytes
-    std::lock_guard<std::mutex> lk(lan::mu);
-    if (index < 0 || index >= remotes || (int)lan::photos.size() != remotes) return 0;  // falta alguem: nao chuta
-    auto it = lan::photos.begin();  // chave = IP virtual 10.77.0.N, entao em ordem de jogador
-    std::advance(it, index);
-    if (it->second.name.empty()) return 0;
-    const std::string n = it->second.name.substr(0, 15);
-    std::memcpy(out, n.c_str(), n.size() + 1);
-    return 1;
-}
-
-extern "C" int saart_peer_photo_at(const char* name, int remote_index, int sole, uint8_t* rgba, uint32_t* hash) {''')
-_MT = "runtime/mobile_tour.cpp"
-edit(_MT, 'void lobby_name(CPUState* c) {', r'''extern "C" int saart_peer_name(int index, int remotes, char* out);
-bool g_counting_slots = false;  // a contagem abaixo chama o proprio lobby_name
-void lobby_name(CPUState* c) {''')
-edit(_MT, '        license_name(c->r[0], "Player");\n    c->r[15] = lr;',
-     '''        license_name(c->r[0], "Player");
-    else if (!g_counting_slots && c->r[0] && std::strncmp(reinterpret_cast<char*>(g_guest_mem + c->r[0]), "Player", 6) == 0) {
-        const CPUState saved = *c;
-        g_counting_slots = true;
-        int remotes = 0, index = -1;
-        for (uint32_t i = 0; i < 4; ++i) {
-            const uint32_t q = guest_invoke(c, 0x00562cfc, {i});
-            if (!q || !g_guest_mem[q] || guest_invoke(c, 0x00562e9c, {i})) continue;
-            if (i == slot) index = remotes;
-            ++remotes;
-        }
-        g_counting_slots = false;
-        *c = saved;
-        char n[16];
-        if (saart_peer_name(index, remotes, n)) std::memcpy(g_guest_mem + c->r[0], n, std::strlen(n) + 1);
-    }
-    c->r[15] = lr;''')
-print("patch.py: nome dos amigos na sala ok")
+print("patch.py: online pelo botao do jogo e nomes dos 4 jogadores ok")

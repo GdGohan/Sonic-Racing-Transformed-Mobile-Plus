@@ -160,7 +160,7 @@ inline int recvfrom(SOCKET s, void* p, size_t n, int flags, sockaddr* from, int*
 # so o trecho de nome/foto do mobile_tour (o resto do arquivo do Android traz trapacas e afins)
 src = read(android / "runtime/mobile_tour.cpp")
 dst = read(win / "runtime/mobile_tour.cpp")
-ADDR = ("005c350c", "0076b288", "007809e4", "00771d8c", "0049d8c8", "003fa59c", "00562dd0", "00562cfc")
+ADDR = ("005c350c", "0076b288", "007809e4", "00771d8c", "0049d8c8", "003fa59c", "00562dd0", "00562cfc", "0076b078")
 block = src[src.index("void license_name("):src.index("void mobile_tour_install() {")]
 decl = "".join("void fn_%s_orig(CPUState* c);\nextern void (*override_fn_%s)(CPUState* c);\n" % (a, a) for a in ADDR)
 hooks = "".join(l + "\n" for l in src.splitlines() if any(l.strip().startswith("override_fn_%s =" % a) for a in ADDR))
@@ -173,7 +173,7 @@ head = ('#include <chrono>\n#include <map>\nextern "C" const uint8_t* saart_phot
 
 have = read(win / "tools/lift_overrides.txt")
 names = ("GetPlayerNameEiPc", "NetLocals7GetName", "FetchProfilePicture", "NetMatchPlayer6Update",
-         "UpdateFetchingPicture", "LobbyGetPlayerPicture", "CreateProfilePicture", "LobbyGetPlayerName")
+         "UpdateFetchingPicture", "LobbyGetPlayerPicture", "CreateProfilePicture", "LobbyGetPlayerName", "NetLocals9SetupName")
 extra = [l for l in read(android / "tools/lift_overrides.txt").splitlines()
          if any(k in l for k in names) and l not in have]
 (win / "tools/lift_overrides.txt").write_text(have.rstrip("\n") + "\n" + "\n".join(extra) + "\n", "utf-8")
