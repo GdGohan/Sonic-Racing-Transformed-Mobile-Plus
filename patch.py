@@ -5675,6 +5675,77 @@ edit(_J, '    File original() {', r'''    /** Reduz as texturas das pistas: cort
             }
         }
 
+        interface Source { InputStream open() throws IOException; }
+
+        private static void copy(InputStream in, OutputStream out) throws IOException {
+            byte[] buf = new byte[1 << 16];
+            for (int n; (n = in.read(buf)) > 0; ) out.write(buf, 0, n);
+        }
+
+        private static void put(java.util.zip.ZipOutputStream out, String name, File file) throws IOException {
+            out.putNextEntry(new ZipEntry(name));
+            try (InputStream in = new java.io.FileInputStream(file)) {
+                copy(in, out);
+            }
+            out.closeEntry();
+        }
+
+        /** Le o zip em duas passadas e grava outro; no disco fica so uma pista por vez. */
+        void zip(Source source, OutputStream target, File tmp, Progress progress) throws IOException {
+            java.util.Map<String, File> cpus = new java.util.LinkedHashMap<>();  // caminho em minusculas -> copia
+            java.util.Map<String, String> names = new java.util.HashMap<>();
+            progress.update("1/2");
+            try (java.util.zip.ZipInputStream in = new java.util.zip.ZipInputStream(source.open())) {
+                for (ZipEntry e; (e = in.getNextEntry()) != null; ) {
+                    String low = e.getName().toLowerCase(Locale.ROOT);
+                    if (e.isDirectory() || !low.endsWith(".cpu.sao")) continue;
+                    File file = new File(tmp, cpus.size() + ".cpu");
+                    try (OutputStream o = new FileOutputStream(file)) {
+                        copy(in, o);
+                    }
+                    cpus.put(low, file);
+                    names.put(low, e.getName());
+                }
+            }
+            java.util.concurrent.ExecutorService pool = java.util.concurrent.Executors.newFixedThreadPool(
+                    Math.max(1, Runtime.getRuntime().availableProcessors() - 1));
+            try (java.util.zip.ZipInputStream in = new java.util.zip.ZipInputStream(source.open());
+                 java.util.zip.ZipOutputStream out = new java.util.zip.ZipOutputStream(
+                         new java.io.BufferedOutputStream(target, 1 << 16))) {
+                out.setLevel(java.util.zip.Deflater.BEST_SPEED);
+                int done = 0;
+                for (ZipEntry e; (e = in.getNextEntry()) != null; ) {
+                    String name = e.getName(), low = name.toLowerCase(Locale.ROOT);
+                    if (e.isDirectory() || cpus.containsKey(low)) continue;  // os .cpu.sao vao no fim
+                    File cpu = low.endsWith(".gpu.sao") ? cpus.get(low.substring(0, low.length() - 8) + ".cpu.sao") : null;
+                    if (cpu == null) {
+                        out.putNextEntry(new ZipEntry(name));
+                        copy(in, out);
+                        out.closeEntry();
+                        continue;
+                    }
+                    String label = "2/2  " + (++done) + "/" + cpus.size() + "  " + name.substring(name.lastIndexOf('/') + 1);
+                    progress.update(label);
+                    File gpu = new File(tmp, "track.gpu");
+                    try (OutputStream o = new FileOutputStream(gpu)) {
+                        copy(in, o);
+                    }
+                    try {
+                        track(cpu, gpu, pool, progress, label);
+                        tracks++;
+                    } catch (Exception x) {  // track() so troca os arquivos quando da certo
+                        failed++;
+                        if (firstError == null) firstError = name + ": " + x;
+                    }
+                    put(out, name, gpu);
+                    gpu.delete();
+                }
+                for (java.util.Map.Entry<String, File> c : cpus.entrySet()) put(out, names.get(c.getKey()), c.getValue());
+            } finally {
+                pool.shutdown();
+            }
+        }
+
         private static int u32(byte[] b, int o) {
             return (b[o] & 255) | (b[o + 1] & 255) << 8 | (b[o + 2] & 255) << 16 | b[o + 3] << 24;
         }
@@ -6019,8 +6090,70 @@ edit(_J, '            getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_
      '            waiting = wait;\n            getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);\n            new Thread(() -> {\n')
 edit(_J, '            for (int i = 0; i < order.size(); i++) {\n                final int at = i;\n',
      '            page.addView(button(t("Otimizar pistas", "Optimize tracks"), this::askOptimize));\n'
+     '            page.addView(button(t("Otimizar um .zip (sem extrair)", "Optimize a .zip (no extraction)"), this::askZip));\n'
      '            for (int i = 0; i < order.size(); i++) {\n                final int at = i;\n')
-edit(_J, '        private void move(int at, int by) {', r'''        private void askOptimize() {
+edit(_J, '        private void move(int at, int by) {', r'''        private static final int OPT_IN = 3, OPT_OUT = 4;
+        private int[] zipLimit;
+        private Uri zipIn;
+
+        private void askZip() {
+            final int[][] limits = {{512, 256}, {1024, 512}, {256, 128}};
+            new android.app.AlertDialog.Builder(this)
+                    .setTitle(t("Escolha a qualidade", "Choose the quality"))
+                    .setItems(new String[] {t("Equilibrado (512)", "Balanced (512)"),
+                            t("Mais nitidez (1024)", "Sharper (1024)"), t("Mais leve (256)", "Lighter (256)")},
+                            (d, which) -> {
+                                zipLimit = limits[which];
+                                startActivityForResult(new Intent(Intent.ACTION_OPEN_DOCUMENT)
+                                        .addCategory(Intent.CATEGORY_OPENABLE).setType("*/*"), OPT_IN);
+                            })
+                    .setNegativeButton(t("Cancelar", "Cancel"), null).show();
+        }
+
+        private void zipResult(int what, Uri uri) {
+            if (what == OPT_IN) {
+                zipIn = uri;
+                startActivityForResult(new Intent(Intent.ACTION_CREATE_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE)
+                        .setType("application/zip").putExtra(Intent.EXTRA_TITLE, nameOf(uri) + "_otimizado.zip"), OPT_OUT);
+                return;
+            }
+            final Uri from = zipIn;
+            final int[] limit = zipLimit;
+            if (from == null || limit == null || from.equals(uri)) return;
+            run(() -> optimizeZip(from, uri, limit));
+        }
+
+        private String optimizeZip(Uri from, Uri to, int[] limit) throws Exception {
+            File tmp = new File(root, "opt.tmp");
+            delete(tmp);
+            tmp.mkdirs();
+            SaoOpt opt = new SaoOpt();
+            opt.diff = limit[0];
+            opt.norm = opt.spec = limit[1];
+            final android.app.AlertDialog dialog = waiting;
+            boolean ok = false;
+            try (OutputStream out = getContentResolver().openOutputStream(to)) {
+                opt.zip(() -> getContentResolver().openInputStream(from), out, tmp, text -> runOnUiThread(() -> {
+                    if (dialog.isShowing())
+                        dialog.setMessage(t("Otimizando... não feche.\n", "Optimizing... do not close.\n") + text);
+                }));
+                ok = true;
+            } finally {
+                delete(tmp);
+                if (!ok) {  // nao deixar um zip pela metade
+                    try {
+                        android.provider.DocumentsContract.deleteDocument(getContentResolver(), to);
+                    } catch (Exception ignored) { }
+                }
+            }
+            String result = t("Pistas: ", "Tracks: ") + opt.tracks
+                    + String.format(Locale.ROOT, "\nGPU: %.1f MB -> %.1f MB", opt.before / 1e6, opt.after / 1e6);
+            if (opt.failed > 0)
+                result += t("\nCom erro (copiadas sem alterar): ", "\nFailed (copied unchanged): ") + opt.failed + "\n" + opt.firstError;
+            return result + t("\nZip salvo.", "\nZip saved.");
+        }
+
+        private void askOptimize() {
             final int[][] limits = {{512, 256}, {1024, 512}, {256, 128}};  // diffuse, normal/specular
             new android.app.AlertDialog.Builder(this)
                     .setTitle(t("Otimizar pistas dos mods ativos", "Optimize tracks of enabled mods"))
@@ -6060,4 +6193,7 @@ edit(_J, '        private void move(int at, int by) {', r'''        private void
         }
 
         private void move(int at, int by) {''')
+edit(_J, '            if (result != RESULT_OK || data == null || data.getData() == null) return;\n            final Uri uri = data.getData();\n',
+     '            if (result != RESULT_OK || data == null || data.getData() == null) return;\n            final Uri uri = data.getData();\n'
+     '            if (what == OPT_IN || what == OPT_OUT) {\n                zipResult(what, uri);\n                return;\n            }\n')
 print("patch.py: otimizador de pistas ok")
