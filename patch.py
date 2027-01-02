@@ -5245,3 +5245,64 @@ edit(_J, '        box.addView(server);\n', r'''        box.addView(server);
         box.addView(codeBox);
 ''')
 print("patch.py: codigo de sala ok")
+
+# ---- diagnostico do online: pacotes trocados e escolha de personagem no log.txt ----
+_ov.write_text(_ov.read_text().rstrip("\n") +
+    "\n0x00561c54        _Z29Network_RequestLocalCharacterjj        log: pedido de personagem\n"
+    "0x00561cd4        _Z32Network_IsLocalCharacterApprovedj        log: aprovacao do personagem\n"
+    "0x00561fe0        _Z28Network_IsCharacterAvailablej        log: personagem livre\n")
+edit(_MT, "void fn_004a11ac_orig(CPUState* c);\n",
+     "".join(f"void fn_{a}_orig(CPUState* c);\nextern void (*override_fn_{a})(CPUState* c);\n"
+             for a in ("00561c54", "00561cd4", "00561fe0")) + "void fn_004a11ac_orig(CPUState* c);\n")
+edit(_MT, "void multiplayer_menu_open(CPUState* c) {", r'''// registra so quando a resposta muda, para nao encher o log
+void net_char_request(CPUState* c) {
+    const uint32_t a = c->r[0], b = c->r[1], lr = c->r[14];
+    std::fprintf(stderr, "[personagem] pedido (%u, %08x)\n", a, b);
+    fn_00561c54_orig(c);
+    c->r[15] = lr;
+}
+void net_char_approved(CPUState* c) {
+    const uint32_t lr = c->r[14];
+    fn_00561cd4_orig(c);
+    static int last = -1;
+    if (last != (int)(c->r[0] & 0xff)) std::fprintf(stderr, "[personagem] aprovado=%d\n", last = (int)(c->r[0] & 0xff));
+    c->r[15] = lr;
+}
+void net_char_available(CPUState* c) {
+    const uint32_t who = c->r[0], lr = c->r[14];
+    fn_00561fe0_orig(c);
+    static int last = -1;
+    static uint32_t last_who = 0;
+    if (last != (int)(c->r[0] & 0xff) || last_who != who)
+        std::fprintf(stderr, "[personagem] %08x livre=%d\n", last_who = who, last = (int)(c->r[0] & 0xff));
+    c->r[15] = lr;
+}
+void multiplayer_menu_open(CPUState* c) {''')
+edit(_MT, "    override_fn_004a11ac = multiplayer_menu_open;\n",
+     "    override_fn_004a11ac = multiplayer_menu_open;\n    override_fn_00561c54 = net_char_request;\n"
+     "    override_fn_00561cd4 = net_char_approved;\n    override_fn_00561fe0 = net_char_available;\n")
+
+edit(_IO, "int host_fd(int guest) {", r'''// a cada 5 s de trafego: quantos pacotes foram e vieram, por aparelho ("todos" = destino ffff)
+void online_stat(bool out, uint16_t peer) {
+    static std::mutex mu;
+    static std::map<std::pair<bool, uint16_t>, unsigned> count;
+    static auto last = std::chrono::steady_clock::now();
+    std::lock_guard<std::mutex> lk(mu);
+    ++count[{out, peer}];
+    const auto now = std::chrono::steady_clock::now();
+    if (now - last < std::chrono::seconds(5)) return;
+    last = now;
+    std::string s;
+    for (const auto& e : count) {
+        char b[48];
+        std::snprintf(b, sizeof b, " %s%04x=%u", e.first.first ? "->" : "<-", e.first.second, e.second);
+        s += b;
+    }
+    count.clear();
+    std::fprintf(stderr, "[multiplayer] eu=%04x%s\n", online_node(), s.c_str());
+}
+int host_fd(int guest) {''')
+edit(_IO, "        std::memcpy(&f[6], &dest, 2);\n", "        std::memcpy(&f[6], &dest, 2);\n        online_stat(true, ntohs(dest));\n")
+edit(_IO, "{ errno = EAGAIN; return -1; }\n    std::memcpy(&from->sin_port, f.data(), 2);\n",
+     "{ errno = EAGAIN; return -1; }\n    online_stat(false, ntohs(who));\n    std::memcpy(&from->sin_port, f.data(), 2);\n")
+print("patch.py: diagnostico do online ok")
