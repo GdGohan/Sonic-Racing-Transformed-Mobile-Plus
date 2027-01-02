@@ -5120,3 +5120,128 @@ edit(_J, '        box.addView(btButton);\n', r'''        box.addView(btButton);
         box.addView(server);
 ''')
 print("patch.py: online pelo botao do jogo e nomes dos 4 jogadores ok")
+
+# ---- online: animacao no botao Online e "Local" escrito como "Online" ----
+_ov.write_text(_ov.read_text().rstrip("\n") + "\n0x004a11ac        _ZN19ciOSMultiPlayerMenuC1Ev        menu de multiplayer aberto: volta ao modo local\n")
+edit(_MT, "void fn_004915c4_orig(CPUState* c);\n",
+     "void fn_004a11ac_orig(CPUState* c);\nextern void (*override_fn_004a11ac)(CPUState* c);\nvoid fn_004915c4_orig(CPUState* c);\n")
+edit(_MT, '''    if (std::getenv("SAART_LAN") && c->r[1] <= 1) {
+        saart_set_online((int)c->r[1]);
+        c->r[1] = 0;  // os dois seguem o fluxo do Local
+    }
+    fn_004915c4_orig(c);
+}''', '''    if (!std::getenv("SAART_LAN") || c->r[1] > 1) return fn_004915c4_orig(c);
+    const bool online = c->r[1] == 1;
+    saart_set_online(online);
+    c->r[1] = 0;  // os dois seguem o fluxo do Local
+    if (!online) return fn_004915c4_orig(c);
+    // O fluxo do Local anima o objeto do botao Local: durante a chamada, ele aponta para o botao Online
+    uint32_t local_obj, online_obj, saved, other;
+    std::memcpy(&local_obj, g_guest_mem + 0x00945c04, 4);   // entradas da GOT usadas por esta funcao
+    std::memcpy(&online_obj, g_guest_mem + 0x00946ab4, 4);
+    std::memcpy(&saved, g_guest_mem + local_obj, 4);
+    std::memcpy(&other, g_guest_mem + online_obj, 4);
+    std::memcpy(g_guest_mem + local_obj, &other, 4);
+    fn_004915c4_orig(c);
+    std::memcpy(g_guest_mem + local_obj, &saved, 4);
+}
+void multiplayer_menu_open(CPUState* c) {  // os dois botoes voltam a mostrar os textos originais
+    if (std::getenv("SAART_LAN")) saart_set_online(0);
+    fn_004a11ac_orig(c);
+}''')
+edit(_MT, "    override_fn_004915c4 = multiplayer_menu_release;\n",
+     "    override_fn_004915c4 = multiplayer_menu_release;\n    override_fn_004a11ac = multiplayer_menu_open;\n")
+
+edit(_IO, 'extern "C" uint32_t saart_lan_ip() {', r'''// no modo online, troca a palavra "Local" (en, pt, es, fr, it, de) por "Online" nos textos do jogo
+extern "C" uint32_t saart_online_text(uint32_t p) {
+    if (!p || !lan::online()) return p;
+    const char* in = (const char*)(g_guest_mem + p);
+    auto letter = [](char ch) { return std::isalpha((unsigned char)ch) || (unsigned char)ch >= 0x80; };
+    static const char* const words[] = {"local", "locale", "locales", "locais", "lokal", "lokale", "lokaler", "lokales", "lokalen"};
+    std::string out;
+    bool changed = false;
+    for (size_t i = 0; in[i];) {
+        if (!letter(in[i])) { out += in[i++]; continue; }
+        size_t j = i;
+        std::string low;
+        while (in[j] && letter(in[j])) low += (char)std::tolower((unsigned char)in[j++]);
+        bool hit = false;
+        for (const char* w : words) hit |= low == w;
+        if (hit) {
+            const bool caps = std::isupper((unsigned char)in[i]) && std::isupper((unsigned char)in[i + 1]);
+            out += caps ? "ONLINE" : std::isupper((unsigned char)in[i]) ? "Online" : "online";
+            changed = true;
+        } else {
+            out.append(in + i, j - i);
+        }
+        i = j;
+    }
+    if (!changed) return p;
+    static std::mutex mu;
+    static std::map<std::string, uint32_t> done;
+    std::lock_guard<std::mutex> lk(mu);
+    uint32_t& q = done[out];
+    if (!q) {
+        q = guest::runtime_alloc((uint32_t)out.size() + 1);
+        if (q) std::memcpy(g_guest_mem + q, out.c_str(), out.size() + 1);
+    }
+    return q ? q : p;
+}
+
+extern "C" uint32_t saart_lan_ip() {''')
+edit(_IO, '#include <atomic>\n', '#include <atomic>\n#include <cctype>\n#include <mutex>\n#include <string>\n')
+_SS = "runtime/settings_screen.cpp"
+edit(_SS, "void fn_0075e038_orig(CPUState* c);\n", 'extern "C" uint32_t saart_online_text(uint32_t p);\nvoid fn_0075e038_orig(CPUState* c);\n')
+edit(_SS, "    if (it == g_text.end()) return fn_0075e038_orig(c);\n", '''    if (it == g_text.end()) {
+        fn_0075e038_orig(c);
+        c->r[0] = saart_online_text(c->r[0]);
+        return;
+    }
+''')
+print("patch.py: animacao e textos do modo online ok")
+
+# ---- online: codigo de sala opcional (so se ve quem usa o mesmo codigo) ----
+edit(_J, '        static String server(Activity a) {\n', r'''        static String code(Activity a) {  // vazio = salas publicas
+            try (java.io.BufferedReader r = new java.io.BufferedReader(new java.io.FileReader(
+                    new File(a.getExternalFilesDir(null), "online_code.txt")))) {
+                String s = r.readLine().toUpperCase(Locale.ROOT).replaceAll("[^A-Z0-9]", "");
+                return s.length() > 10 ? s.substring(0, 10) : s;
+            } catch (Exception e) { return ""; }
+        }
+
+        static String server(Activity a) {
+''')
+edit(_J, '                    o.write(("GET /sala/" + ROOM + (group == 0 ? "" : String.valueOf(group + 1)) + " HTTP/1.1',
+     '                    final String code = code(a);\n'
+     '                    // "PV" separa as privadas das publicas (SASRT...)\n'
+     '                    final String room = !code.isEmpty() ? "PV" + code : ROOM + (group == 0 ? "" : String.valueOf(group + 1));\n'
+     '                    o.write(("GET /sala/" + room + " HTTP/1.1')
+edit(_J, '                    if (status.contains(" 409")) {  // grupo cheio: tenta o proximo\n',
+     '                    if (status.contains(" 409")) {  // grupo cheio: tenta o proximo\n'
+     '                        if (!code.isEmpty()) throw new IOException("sala " + code + " cheia");\n')
+edit(_J, 'toast(a, "Online: conectado (grupo " + (group + 1) + ")");',
+     'toast(a, code.isEmpty() ? "Online: conectado (grupo " + (group + 1) + ")" : "Online: conectado (sala " + code + ")");')
+edit(_J, '        box.addView(server);\n', r'''        box.addView(server);
+        final TextView codeTitle = new TextView(this);
+        codeTitle.setText(t("Código da sala (vazio = pública)", "Room code (empty = public)"));
+        box.addView(codeTitle);
+        final android.widget.EditText codeBox = new android.widget.EditText(this);
+        codeBox.setSingleLine(true);
+        codeBox.setFilters(new android.text.InputFilter[] {new android.text.InputFilter.LengthFilter(10)});
+        codeBox.setInputType(android.text.InputType.TYPE_CLASS_TEXT
+                | android.text.InputType.TYPE_TEXT_FLAG_CAP_CHARACTERS
+                | android.text.InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
+        final File codeFile = new File(getExternalFilesDir(null), "online_code.txt");
+        codeBox.setText(OnlineBridge.code(this));
+        codeBox.addTextChangedListener(new android.text.TextWatcher() {
+            public void beforeTextChanged(CharSequence s, int a, int b, int c) { }
+            public void onTextChanged(CharSequence s, int a, int b, int c) { }
+            public void afterTextChanged(android.text.Editable s) {
+                try (java.io.FileWriter w = new java.io.FileWriter(codeFile)) {
+                    w.write(s.toString().trim());
+                } catch (IOException e) { /* sem armazenamento */ }
+            }
+        });
+        box.addView(codeBox);
+''')
+print("patch.py: codigo de sala ok")
