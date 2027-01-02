@@ -5351,3 +5351,253 @@ void multiplayer_menu_open(CPUState* c) {''')
 edit(_MT, "    override_fn_004a11ac = multiplayer_menu_open;\n",
      "    override_fn_004a11ac = multiplayer_menu_open;\n    override_fn_00611cb4 = results_name;\n")
 print("patch.py: nome nos resultados ok")
+
+# ---- diagnostico: por onde passam os textos com "local" ----
+edit(_IO, "    const char* in = (const char*)(g_guest_mem + p);\n",
+     "    const char* in = (const char*)(g_guest_mem + p);\n"
+     r'    if (std::strstr(in, "oca") || std::strstr(in, "OCA")) std::fprintf(stderr, "[text] %s\n", in);' "\n")
+
+# ---- chat do multiplayer: frases prontas no online, texto livre no local (Wi-Fi) ----
+edit(_IO, 'extern "C" uint32_t saart_lan_ip() {', r'''extern "C" void saart_set_chat(int mode) {  // 0 = escondido, 1 = local, 2 = online
+    const int s = ::socket(AF_INET, SOCK_DGRAM, 0);
+    if (s < 0) return;
+    const uint8_t msg = (uint8_t)(10 + mode);
+    const sockaddr_in br = lan::online_bridge();
+    ::sendto(s, &msg, 1, 0, (const sockaddr*)&br, sizeof br);
+    ::close(s);
+}
+
+extern "C" uint32_t saart_lan_ip() {''')
+edit(_MT, 'extern "C" void saart_set_online(int on);\n',
+     'extern "C" void saart_set_online(int on);\nextern "C" void saart_set_chat(int mode);\n')
+edit(_MT, "    saart_set_online(online);\n    c->r[1] = 0;",
+     "    saart_set_online(online);\n    saart_set_chat(online ? 2 : 1);\n    c->r[1] = 0;")
+edit(_MT, '    if (std::getenv("SAART_LAN")) saart_set_online(0);\n    fn_004a11ac_orig(c);',
+     '    if (std::getenv("SAART_LAN")) { saart_set_online(0); saart_set_chat(0); }\n    fn_004a11ac_orig(c);')
+
+edit(_J, "    public static class Game extends android.app.NativeActivity {\n", r'''    // chat: online so manda o numero da frase (pelo relay); local manda texto por broadcast no Wi-Fi
+    static final class Chat {
+        static final int PORT = 47802;
+        static final String[][] PHRASES = {
+            {"Oi!", "Hi!"}, {"Boa sorte!", "Good luck!"}, {"Bora!", "Let's go!"},
+            {"Boa corrida!", "Good race!"}, {"Parabéns!", "Well done!"},
+            {"Revanche?", "Rematch?"}, {"Espera aí!", "Wait!"}, {"Tchau!", "Bye!"}};
+        static volatile java.util.concurrent.BlockingQueue<byte[]> net;  // fila do relay
+        private static final int ID = 100 + new java.util.Random().nextInt(900);
+        private static volatile int mode;
+        private static java.net.DatagramSocket wifi;
+        private static android.widget.PopupWindow button, panel, feed;
+        private static TextView feedText;
+        private static final java.util.ArrayDeque<String> lines = new java.util.ArrayDeque<>();
+        private static Runnable hide;
+
+        static String tr(String pt, String en) {
+            return Locale.getDefault().getLanguage().equals("pt") ? pt : en;
+        }
+
+        static void mode(final Activity a, final int m) {
+            mode = m;
+            if (m == 1) listen(a);
+            a.runOnUiThread(() -> {
+                close(panel);
+                if (m == 0) { close(button); close(feed); button = feed = null; lines.clear(); }
+                else if (button == null) a.getWindow().getDecorView().postDelayed(() -> showButton(a), 500);
+            });
+        }
+
+        static void close(android.widget.PopupWindow p) {
+            if (p != null && p.isShowing()) try { p.dismiss(); } catch (Exception e) { /* janela ja saiu */ }
+        }
+
+        static int dp(Activity a, int v) { return Math.round(v * a.getResources().getDisplayMetrics().density); }
+
+        static android.graphics.drawable.GradientDrawable blue(Activity a) {
+            android.graphics.drawable.GradientDrawable d = new android.graphics.drawable.GradientDrawable(
+                    android.graphics.drawable.GradientDrawable.Orientation.TOP_BOTTOM,
+                    new int[] {0xF22A9FD6, 0xF21B2D66, 0xF214204A});
+            d.setCornerRadius(dp(a, 4));
+            d.setStroke(dp(a, 1), 0xFF6FD0F5);
+            return d;
+        }
+
+        static TextView label(Activity a, String s, int size) {
+            TextView t = new TextView(a);
+            t.setText(s);
+            t.setTextSize(size);
+            t.setTextColor(0xFFFFFFFF);
+            t.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
+            t.setGravity(android.view.Gravity.CENTER);
+            t.setPadding(dp(a, 14), dp(a, 8), dp(a, 14), dp(a, 8));
+            return t;
+        }
+
+        static void showButton(Activity a) {
+            if (mode == 0 || button != null || a.isFinishing()) return;
+            TextView b = label(a, "CHAT", 14);
+            b.setBackground(blue(a));
+            b.setOnClickListener(v -> open(a));
+            button = new android.widget.PopupWindow(b, -2, -2, false);
+            button.showAtLocation(a.getWindow().getDecorView(),
+                    android.view.Gravity.LEFT | android.view.Gravity.BOTTOM, dp(a, 12), dp(a, 12));
+        }
+
+        static void open(final Activity a) {
+            if (panel != null && panel.isShowing()) { close(panel); return; }
+            android.widget.LinearLayout box = new android.widget.LinearLayout(a);
+            box.setOrientation(android.widget.LinearLayout.VERTICAL);
+            box.setBackground(blue(a));
+            box.setPadding(dp(a, 8), dp(a, 8), dp(a, 8), dp(a, 8));
+            box.addView(label(a, "CHAT", 16));
+            android.widget.LinearLayout row = null;
+            for (int i = 0; i < PHRASES.length; i++) {
+                if (i % 2 == 0) { row = new android.widget.LinearLayout(a); box.addView(row); }
+                final int n = i;
+                TextView p = label(a, tr(PHRASES[i][0], PHRASES[i][1]), 14);
+                p.setBackground(blue(a));
+                p.setOnClickListener(v -> { send(a, 1, new byte[] {(byte) n}); close(panel); });
+                row.addView(p, new android.widget.LinearLayout.LayoutParams(0, -2, 1));
+            }
+            if (mode == 1) {
+                final android.widget.EditText e = new android.widget.EditText(a);
+                e.setSingleLine(true);
+                e.setTextColor(0xFFFFFFFF);
+                e.setHintTextColor(0xFF9FC4E0);
+                e.setHint(tr("Escreva e envie", "Type and send"));
+                e.setFilters(new android.text.InputFilter[] {new android.text.InputFilter.LengthFilter(60)});
+                e.setImeOptions(android.view.inputmethod.EditorInfo.IME_ACTION_SEND
+                        | android.view.inputmethod.EditorInfo.IME_FLAG_NO_EXTRACT_UI);
+                final Runnable go = () -> {
+                    String s = e.getText().toString().trim();
+                    if (!s.isEmpty()) send(a, 2, s.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+                    close(panel);
+                };
+                e.setOnEditorActionListener((v, id, ev) -> {
+                    if (ev != null && ev.getAction() != android.view.KeyEvent.ACTION_DOWN) return true;
+                    go.run();
+                    return true;
+                });
+                e.setOnKeyListener((v, code, ev) -> {
+                    if (code != android.view.KeyEvent.KEYCODE_ESCAPE) return false;
+                    close(panel);
+                    return true;
+                });
+                box.addView(e, new android.widget.LinearLayout.LayoutParams(-1, -2));
+            }
+            panel = new android.widget.PopupWindow(box, dp(a, 340), -2, true);
+            panel.setBackgroundDrawable(new android.graphics.drawable.ColorDrawable(0));
+            panel.setOutsideTouchable(true);
+            panel.setInputMethodMode(android.widget.PopupWindow.INPUT_METHOD_NEEDED);
+            panel.showAtLocation(a.getWindow().getDecorView(),
+                    android.view.Gravity.LEFT | android.view.Gravity.TOP, dp(a, 12), dp(a, 40));
+        }
+
+        static void send(final Activity a, int type, byte[] data) {
+            // [porta 0][porta 0][de][para todos][tipo][dados]
+            final byte[] f = new byte[9 + data.length];
+            f[4] = (byte) (ID >> 8);
+            f[5] = (byte) ID;
+            f[6] = f[7] = (byte) 255;
+            f[8] = (byte) type;
+            System.arraycopy(data, 0, f, 9, data.length);
+            if (mode == 2) {
+                if (net != null) net.offer(f);
+            } else if (mode == 1) {
+                new Thread(() -> broadcast(f)).start();
+            }
+            show(a, tr("Você", "You"), type, f, 9, data.length);
+        }
+
+        static void broadcast(byte[] f) {
+            try {
+                java.util.Set<java.net.InetAddress> to = new java.util.HashSet<>();
+                to.add(java.net.InetAddress.getByName("255.255.255.255"));
+                for (java.net.NetworkInterface n : java.util.Collections.list(java.net.NetworkInterface.getNetworkInterfaces()))
+                    for (java.net.InterfaceAddress i : n.getInterfaceAddresses())
+                        if (i.getBroadcast() != null) to.add(i.getBroadcast());
+                for (java.net.InetAddress d : to)
+                    try { wifi.send(new java.net.DatagramPacket(f, f.length, d, PORT)); }
+                    catch (IOException e) { /* interface sem broadcast */ }
+            } catch (Exception e) { android.util.Log.w("saart-chat", e); }
+        }
+
+        static synchronized void listen(final Activity a) {
+            if (wifi != null) return;
+            try {
+                wifi = new java.net.DatagramSocket(PORT);
+                wifi.setBroadcast(true);
+            } catch (IOException e) { android.util.Log.w("saart-chat", e); wifi = null; return; }
+            new Thread(() -> {
+                byte[] buf = new byte[512];
+                String last = "";
+                long when = 0;
+                try {
+                    while (true) {
+                        java.net.DatagramPacket p = new java.net.DatagramPacket(buf, buf.length);
+                        wifi.receive(p);
+                        int n = p.getLength();
+                        if (mode != 1 || n < 10) continue;
+                        // o mesmo aviso chega por mais de um endereco de broadcast
+                        String key = new String(buf, 0, n, "ISO-8859-1");
+                        if (key.equals(last) && System.currentTimeMillis() - when < 500) continue;
+                        last = key;
+                        when = System.currentTimeMillis();
+                        receive(a, buf[4], buf[5], buf[8], buf, 9, n - 9);
+                    }
+                } catch (IOException e) { android.util.Log.w("saart-chat", e); }
+            }).start();
+        }
+
+        static void receive(Activity a, byte hi, byte lo, int type, byte[] d, int at, int len) {
+            int who = (hi & 255) << 8 | (lo & 255);
+            if (who == ID || (mode == 2 && type != 1)) return;  // online: so frases prontas
+            show(a, tr("Jogador ", "Player ") + who, type, d, at, len);
+        }
+
+        static void show(final Activity a, String who, int type, byte[] d, int at, int len) {
+            final String text;
+            if (type == 1 && len == 1 && d[at] >= 0 && d[at] < PHRASES.length)
+                text = tr(PHRASES[d[at]][0], PHRASES[d[at]][1]);
+            else if (type == 2 && len > 0 && len <= 240)
+                text = new String(d, at, len, java.nio.charset.StandardCharsets.UTF_8).replace('\n', ' ');
+            else return;
+            final String line = who + ": " + text;
+            a.runOnUiThread(() -> {
+                if (mode == 0 || a.isFinishing()) return;
+                lines.add(line);
+                while (lines.size() > 4) lines.poll();
+                if (feed == null) {
+                    feedText = label(a, "", 13);
+                    feedText.setGravity(android.view.Gravity.LEFT);
+                    feedText.setBackground(blue(a));
+                    feed = new android.widget.PopupWindow(feedText, -2, -2, false);
+                    feed.setTouchable(false);
+                }
+                feedText.setText(android.text.TextUtils.join("\n", lines));
+                close(feed);
+                android.view.View root = a.getWindow().getDecorView();
+                feed.showAtLocation(root, android.view.Gravity.LEFT | android.view.Gravity.BOTTOM, dp(a, 12), dp(a, 60));
+                if (hide != null) root.removeCallbacks(hide);
+                hide = () -> close(feed);
+                root.postDelayed(hide, 6000);
+            });
+        }
+    }
+
+    public static class Game extends android.app.NativeActivity {
+''')
+# a ponte entrega ao chat os comandos de modo e os quadros com porta 0
+edit(_J, "new java.util.concurrent.ArrayBlockingQueue<>(256);\n",
+     "new java.util.concurrent.ArrayBlockingQueue<>(256);\n            Chat.net = out;\n")
+edit(_J, "                            if (p.getLength() == 1) {\n",
+     "                            if (p.getLength() == 1 && buf[0] >= 10) {\n"
+     "                                Chat.mode(a, buf[0] - 10);\n"
+     "                            } else if (p.getLength() == 1) {\n")
+_jt = "                        int port = (f[3] & 255) << 8 | (f[4] & 255);\n                        f[3] = f[1];\n"
+_a = "static final class OnlineBridge {"
+_p = pathlib.Path(sys.argv[1]) / _J
+_head, _tail = _p.read_text("utf-8").split(_a, 1)  # so a ponte online (a Bluetooth tem linhas iguais)
+assert _jt in _tail
+_p.write_text(_head + _a + _tail.replace(_jt, _jt.replace("                        f[3] = f[1];\n",
+    "                        if (port == 0) { if (n > 10) Chat.receive(a, f[5], f[6], f[9], f, 10, n - 10); continue; }\n"
+    "                        f[3] = f[1];\n"), 1), "utf-8")
+print("patch.py: chat do multiplayer ok")
