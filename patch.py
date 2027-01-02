@@ -4966,3 +4966,16 @@ edit(_J, '''            try (java.io.FileWriter w = new java.io.FileWriter(file)
                     t("Jogador 3", "Player 3"), t("Jogador 4", "Player 4")}, (x, i) -> save.onReceiveValue(roles[i])).show();
 ''')
 print("patch.py: online com 4 vagas ok")
+
+# ---- teste do online do jogo: finge rede e login, so com o arquivo "onlinetest" ----
+edit("runtime/android/jni.cpp", '    if (n == "isNetworkAvailable") return 0;', r'''    if (std::getenv("SAART_ONLINE_TEST") && (n == "isNetworkAvailable" || n == "isSignedIn" || n == "isPlayerLoggedIn")) {
+        std::fprintf(stderr, "[online-teste] %s -> sim\n", n.c_str());
+        return 1;
+    }
+    if (n == "isNetworkAvailable") return 0;''')
+edit(_M, '    if (access((base + "/lan").c_str(), F_OK) == 0) {\n',
+     '    if (access((base + "/onlinetest").c_str(), F_OK) == 0) setenv("SAART_ONLINE_TEST", "1", 1);\n'
+     '    if (access((base + "/lan").c_str(), F_OK) == 0) {\n')
+edit(_J, '        box.addView(netButton);\n',
+     '        box.addView(netButton);\n        toggle(box, t("Testar online do jogo", "Test in-game online"), "onlinetest");\n')
+print("patch.py: teste do online do jogo ok")
