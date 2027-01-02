@@ -5306,3 +5306,48 @@ edit(_IO, "        std::memcpy(&f[6], &dest, 2);\n", "        std::memcpy(&f[6],
 edit(_IO, "{ errno = EAGAIN; return -1; }\n    std::memcpy(&from->sin_port, f.data(), 2);\n",
      "{ errno = EAGAIN; return -1; }\n    online_stat(false, ntohs(who));\n    std::memcpy(&from->sin_port, f.data(), 2);\n")
 print("patch.py: diagnostico do online ok")
+
+# ---- sem SASRT+: All-Star original do jogo (comprado com estrela; as caixas de item nao o dao) ----
+edit("runtime/overrides.cpp", "    settings_screen_install();\n", '''    if (host_config().addon_file.empty()) {  // sem SASRT+ nao instala as mudancas do port no All-Star
+        override_fn_00424024 = nullptr;
+        override_fn_00424110 = nullptr;
+        override_fn_00543894 = nullptr;
+        override_fn_0057b724 = nullptr;
+        override_fn_0057b668 = nullptr;
+        override_fn_0057b7c0 = nullptr;
+        override_fn_0057d10c = nullptr;
+        override_fn_0053bcac = nullptr;
+        override_fn_00584c70 = nullptr;
+    }
+    settings_screen_install();
+''')
+print("patch.py: All-Star original sem SASRT+ ok")
+
+# ---- nome na tela de resultados: GetPlayerGametagString nao passa pelos outros ganchos ----
+_ov.write_text(_ov.read_text().rstrip("\n") + "\n0x00611cb4        _Z22GetPlayerGametagStringi        nome da licenca nos resultados\n")
+edit(_MT, "void fn_004a11ac_orig(CPUState* c);\n",
+     "void fn_00611cb4_orig(CPUState* c);\nextern void (*override_fn_00611cb4)(CPUState* c);\nvoid fn_004a11ac_orig(CPUState* c);\n")
+edit(_MT, "void multiplayer_menu_open(CPUState* c) {", r'''void results_name(CPUState* c) {  // GetPlayerGametagString(corredor) -> const char*
+    const uint32_t i = c->r[0], lr = c->r[14];
+    fn_00611cb4_orig(c);
+    const uint32_t got = c->r[0];
+    const char* name = std::getenv("SAART_NAME");
+    if (name && *name && got) {
+        const uint32_t racer = guest_invoke(c, 0x00401048, {i});  // RaceHandler::GetRacer
+        const bool mine = racer && (guest_invoke(c, 0x0042843c, {racer}) & 0xff);  // Racer::IsLocalHumanPlayer
+        static uint32_t buf = 0;
+        if (mine && !buf) buf = runtime_alloc(16);  // buffer nosso: o texto do jogo pode ser menor que o nome
+        c->r[0] = got;
+        if (mine && buf) {
+            const size_t n = std::min<size_t>(std::strlen(name), 15);
+            std::memcpy(g_guest_mem + buf, name, n);
+            g_guest_mem[buf + n] = 0;
+            c->r[0] = buf;
+        }
+    }
+    c->r[15] = lr;
+}
+void multiplayer_menu_open(CPUState* c) {''')
+edit(_MT, "    override_fn_004a11ac = multiplayer_menu_open;\n",
+     "    override_fn_004a11ac = multiplayer_menu_open;\n    override_fn_00611cb4 = results_name;\n")
+print("patch.py: nome nos resultados ok")
