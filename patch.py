@@ -4814,13 +4814,14 @@ edit(_J, '        static void run(Activity a, String[] cfg) {\n', r'''        st
                         if (!javax.net.ssl.HttpsURLConnection.getDefaultHostnameVerifier().verify(u.getHost(), s.getSession()))
                             throw new IOException("certificado invalido");
                         final java.io.OutputStream o = s.getOutputStream();
-                        o.write(("GET /sala/" + cfg[3] + " HTTP/1.1\r\nHost: " + u.getHost()
+                        o.write(("GET /sala/" + cfg[3] + "?papel=" + cfg[0] + " HTTP/1.1\r\nHost: " + u.getHost()
                                 + "\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\n"
                                 + "Sec-WebSocket-Key: " + android.util.Base64.encodeToString(
                                         java.util.UUID.randomUUID().toString().substring(0, 16).getBytes(), android.util.Base64.NO_WRAP)
                                 + "\r\n\r\n").getBytes("US-ASCII"));
                         java.io.DataInputStream in = new java.io.DataInputStream(new java.io.BufferedInputStream(s.getInputStream()));
                         String status = line(in);
+                        if (status.contains(" 409")) throw new IOException(cfg[0].equals("host") ? "essa sala já tem criador, toque em Entrar" : "essa sala já tem convidado");
                         if (!status.contains(" 101")) throw new IOException(status);
                         while (!line(in).isEmpty()) { }
                         s.setSoTimeout(0);
@@ -4928,3 +4929,40 @@ edit(_J, '    File original() {', r'''    static String[] onlineCfg(File f) {
 
     File original() {'''.replace("__URL__", _ONLINE_URL))
 print("patch.py: modo online ok")
+
+# ---- online/Bluetooth: ate 4 jogadores (cada vaga tem o seu IP virtual) ----
+# quadro jogo -> ponte: [porta origem][porta destino][de][para][dados]; ponte -> jogo: [porta origem][de][para][dados]
+edit(_IO, "d == bt_ip(3 - bt()) || d == bt_ip(255)", "(ntohl(d) >> 8) == 0x0A4D00u")
+edit(_IO, "std::vector<uint8_t> f(n + 4);", "std::vector<uint8_t> f(n + 6);")
+edit(_IO, "std::memcpy(f.data() + 4, data, n);",
+     "f[4] = (uint8_t)bt();\n        f[5] = d == INADDR_BROADCAST ? 255 : (uint8_t)(ntohl(d) & 255u);\n        std::memcpy(f.data() + 6, data, n);")
+edit(_IO, "std::vector<uint8_t> f(n + 2);", "std::vector<uint8_t> f(n + 4);")
+edit(_IO, "if (r >= 2 && from->sin_port", "if (r >= 4 && from->sin_port")
+edit(_IO, "from->sin_addr.s_addr = bt_ip(3 - bt());\n        std::memcpy(out, f.data() + 2, r - 2);\n        return r - 2;",
+     "if (f[3] != 255 && f[3] != bt()) { errno = EAGAIN; return -1; }  // e para outro jogador\n"
+     "        from->sin_addr.s_addr = bt_ip(f[2]);\n        std::memcpy(out, f.data() + 4, r - 4);\n        return r - 4;")
+edit(_M, 'strcmp(mode, "host") == 0 ? "1" : "2"', "mode[0] == 'h' ? \"1\" : mode[4] ? mode + 4 : \"2\"")
+
+edit(_J, 'out.clear();\n                        writer = new Thread(() -> {\n                            try {\n                                while (true) {\n                                    byte[] f = out.poll(',
+     'out.clear();\n                        final boolean[] seen = new boolean[16];\n                        writer = new Thread(() -> {\n                            try {\n                                while (true) {\n                                    byte[] f = out.poll(')
+edit(_J, "if (op != 2 || n < 5) continue;",
+     'if (op != 2 || n < 7) continue;\n                            if (!seen[f[5] & 15]) { seen[f[5] & 15] = true; toast(a, "Online: jogador " + (f[5] & 15) + " entrou"); }')
+edit(_J, ': "essa sala já tem convidado");', ': "essa vaga já está ocupada, escolha outra");')
+
+edit(_J, '''            try (java.io.FileWriter w = new java.io.FileWriter(file)) {
+                w.write((which == android.content.DialogInterface.BUTTON_POSITIVE ? "host ws " : "join ws ") + s + " " + c);
+            } catch (IOException e) { return; }
+            button.setText("Online: " + c);
+''', '''            final String url = s, code = c;
+            final android.webkit.ValueCallback<String> save = role -> {
+                try (java.io.FileWriter w = new java.io.FileWriter(file)) {
+                    w.write(role + " ws " + url + " " + code);
+                } catch (IOException e) { return; }
+                button.setText("Online: " + code);
+            };
+            if (which == android.content.DialogInterface.BUTTON_POSITIVE) { save.onReceiveValue("host"); return; }
+            final String[] roles = {"join", "join3", "join4"};
+            new android.app.AlertDialog.Builder(this).setItems(new String[] {t("Jogador 2", "Player 2"),
+                    t("Jogador 3", "Player 3"), t("Jogador 4", "Player 4")}, (x, i) -> save.onReceiveValue(roles[i])).show();
+''')
+print("patch.py: online com 4 vagas ok")
