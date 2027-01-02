@@ -5636,6 +5636,7 @@ edit(_J, '    File original() {', r'''    /** Reduz as texturas das pistas: cort
                 {{0, 1, 2, 3, 4, 5, 6, 7}, {8, 9, 10, 11, 12, 13, 14, 15}}};
 
         int diff = 512, norm = 256, spec = 256, lightmap = 2048;
+        int level = java.util.zip.Deflater.BEST_SPEED;  // compressao do zip novo
         long before, after;
         int tracks, failed;
         String firstError;
@@ -5712,7 +5713,7 @@ edit(_J, '    File original() {', r'''    /** Reduz as texturas das pistas: cort
             try (java.util.zip.ZipInputStream in = new java.util.zip.ZipInputStream(source.open());
                  java.util.zip.ZipOutputStream out = new java.util.zip.ZipOutputStream(
                          new java.io.BufferedOutputStream(target, 1 << 16))) {
-                out.setLevel(java.util.zip.Deflater.BEST_SPEED);
+                out.setLevel(level);
                 int done = 0;
                 for (ZipEntry e; (e = in.getNextEntry()) != null; ) {
                     String name = e.getName(), low = name.toLowerCase(Locale.ROOT);
@@ -6094,6 +6095,7 @@ edit(_J, '            for (int i = 0; i < order.size(); i++) {\n                
      '            for (int i = 0; i < order.size(); i++) {\n                final int at = i;\n')
 edit(_J, '        private void move(int at, int by) {', r'''        private static final int OPT_IN = 3, OPT_OUT = 4;
         private int[] zipLimit;
+        private int zipLevel = 1;
         private Uri zipIn;
 
         private void askZip() {
@@ -6104,6 +6106,19 @@ edit(_J, '        private void move(int at, int by) {', r'''        private stat
                             t("Mais nitidez (1024)", "Sharper (1024)"), t("Mais leve (256)", "Lighter (256)")},
                             (d, which) -> {
                                 zipLimit = limits[which];
+                                askLevel();
+                            })
+                    .setNegativeButton(t("Cancelar", "Cancel"), null).show();
+        }
+
+        private void askLevel() {
+            final int[] levels = {0, 1, 6, 9};
+            new android.app.AlertDialog.Builder(this)
+                    .setTitle(t("Compressão do zip novo", "Compression of the new zip"))
+                    .setItems(new String[] {t("Armazenar (sem compressão)", "Store (no compression)"),
+                            t("Rápida", "Fast"), t("Normal", "Normal"), t("Máxima (lenta)", "Maximum (slow)")},
+                            (d, which) -> {
+                                zipLevel = levels[which];
                                 startActivityForResult(new Intent(Intent.ACTION_OPEN_DOCUMENT)
                                         .addCategory(Intent.CATEGORY_OPENABLE).setType("*/*"), OPT_IN);
                             })
@@ -6130,6 +6145,7 @@ edit(_J, '        private void move(int at, int by) {', r'''        private stat
             SaoOpt opt = new SaoOpt();
             opt.diff = limit[0];
             opt.norm = opt.spec = limit[1];
+            opt.level = zipLevel;
             final android.app.AlertDialog dialog = waiting;
             boolean ok = false;
             try (OutputStream out = getContentResolver().openOutputStream(to)) {
