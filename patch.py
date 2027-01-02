@@ -4920,6 +4920,8 @@ edit(_J, '    public static class Game extends android.app.NativeActivity {\n', 
     static final class OnlineBridge {
         static final String DEFAULT = "__URL__";
         static final String ROOM = "SASRT";
+        static final int GROUPS = 10;  // SASRT, SASRT2, ... SASRT10
+        private static volatile int group;
         private static boolean started;
         private static volatile boolean wanted;
         private static volatile java.net.Socket socket;
@@ -4983,7 +4985,7 @@ edit(_J, '    public static class Game extends android.app.NativeActivity {\n', 
                             java.net.DatagramPacket p = new java.net.DatagramPacket(buf, buf.length);
                             udp.receive(p);
                             if (p.getLength() == 1) {
-                                synchronized (OnlineBridge.class) { wanted = buf[0] == 1; OnlineBridge.class.notifyAll(); }
+                                synchronized (OnlineBridge.class) { if (!wanted) group = 0; wanted = buf[0] == 1; OnlineBridge.class.notifyAll(); }
                                 if (!wanted) close();
                             } else if (wanted) {
                                 out.offer(java.util.Arrays.copyOf(buf, p.getLength()));
@@ -4994,7 +4996,7 @@ edit(_J, '    public static class Game extends android.app.NativeActivity {\n', 
                 while (true) {
                     synchronized (OnlineBridge.class) { while (!wanted) OnlineBridge.class.wait(); }
                     session(a, out, udp, lo);
-                    if (wanted) Thread.sleep(3000);  // tenta de novo
+                    if (wanted) Thread.sleep(1000);  // tenta de novo
                 }
             } catch (Exception e) {
                 android.util.Log.e("saart-online", "ponte parou", e);
@@ -5023,18 +5025,22 @@ edit(_J, '    public static class Game extends android.app.NativeActivity {\n', 
                     socket = s;
                     if (!wanted) return;
                     final java.io.OutputStream o = s.getOutputStream();
-                    o.write(("GET /sala/" + ROOM + " HTTP/1.1\r\nHost: " + u.getHost()
+                    o.write(("GET /sala/" + ROOM + (group == 0 ? "" : String.valueOf(group + 1)) + " HTTP/1.1\r\nHost: " + u.getHost()
                             + "\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\n"
                             + "Sec-WebSocket-Key: " + android.util.Base64.encodeToString(
                                     java.util.UUID.randomUUID().toString().substring(0, 16).getBytes(), android.util.Base64.NO_WRAP)
                             + "\r\n\r\n").getBytes("US-ASCII"));
                     java.io.DataInputStream in = new java.io.DataInputStream(new java.io.BufferedInputStream(s.getInputStream()));
                     String status = line(in);
-                    if (status.contains(" 409")) throw new IOException("servidor cheio");
+                    if (status.contains(" 409")) {  // grupo cheio: tenta o proximo
+                        group = (group + 1) % GROUPS;
+                        if (group != 0) return;
+                        throw new IOException("servidor cheio");
+                    }
                     if (!status.contains(" 101")) throw new IOException(status);
                     while (!line(in).isEmpty()) { }
                     s.setSoTimeout(60000);
-                    toast(a, "Online: conectado");
+                    toast(a, "Online: conectado (grupo " + (group + 1) + ")");
                     queue.clear();
                     writer = new Thread(() -> {
                         try {
