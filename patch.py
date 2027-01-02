@@ -5623,3 +5623,441 @@ for _n, _b in _gp:  # registra so a primeira chamada de cada uma
          '    {"%s", [](CPUState* c) { static bool seen; if (!seen) { seen = true; '
          'std::fprintf(stderr, "[gplay] %s\\n"); } %s }},\n' % (_n, _n, _b))
 print("patch.py: rastreio do online original ok")
+
+# ---- mods: otimizador de texturas das pistas (.cpu.sao + .gpu.sao) ----
+edit(_J, '    File original() {', r'''    /** Reduz as texturas das pistas: corta os mipmaps grandes e passa as opacas para ETC1. */
+    static final class SaoOpt {
+        interface Progress { void update(String text); }
+
+        private static final int TEX = 0x0C82D1D6, RGBA = 1, DXT1 = 4, DXT5 = 6, HDR = 13, ETC1 = 25;
+        private static final int[][] TABLES = {{2, 8}, {5, 17}, {9, 29}, {13, 42}, {18, 60}, {24, 80}, {33, 106}, {47, 183}};
+        private static final int[][][] HALVES = {
+                {{0, 1, 4, 5, 8, 9, 12, 13}, {2, 3, 6, 7, 10, 11, 14, 15}},
+                {{0, 1, 2, 3, 4, 5, 6, 7}, {8, 9, 10, 11, 12, 13, 14, 15}}};
+
+        int diff = 512, norm = 256, spec = 256, lightmap = 2048;
+        long before, after;
+        int tracks, failed;
+        String firstError;
+
+        /** Todos os pares .cpu.sao / .gpu.sao dentro da pasta. */
+        static void find(File folder, java.util.List<File[]> into) {
+            File[] all = folder.listFiles();
+            if (all == null) return;
+            for (File f : all) {
+                if (f.isDirectory()) {
+                    find(f, into);
+                } else if (f.getName().toLowerCase(Locale.ROOT).endsWith(".cpu.sao")) {
+                    String want = f.getName().substring(0, f.getName().length() - 8) + ".gpu.sao";
+                    for (File g : all)
+                        if (g.getName().equalsIgnoreCase(want)) into.add(new File[] {f, g});
+                }
+            }
+        }
+
+        void run(java.util.List<File[]> pairs, Progress progress) {
+            java.util.concurrent.ExecutorService pool = java.util.concurrent.Executors.newFixedThreadPool(
+                    Math.max(1, Runtime.getRuntime().availableProcessors() - 1));
+            try {
+                for (int i = 0; i < pairs.size(); i++) {
+                    String label = (i + 1) + "/" + pairs.size() + "  " + pairs.get(i)[1].getName();
+                    progress.update(label);
+                    try {
+                        track(pairs.get(i)[0], pairs.get(i)[1], pool, progress, label);
+                        tracks++;
+                    } catch (Exception e) {
+                        failed++;
+                        if (firstError == null) firstError = pairs.get(i)[1].getName() + ": " + e;
+                    }
+                }
+            } finally {
+                pool.shutdown();
+            }
+        }
+
+        private static int u32(byte[] b, int o) {
+            return (b[o] & 255) | (b[o + 1] & 255) << 8 | (b[o + 2] & 255) << 16 | b[o + 3] << 24;
+        }
+
+        private static void put32(byte[] b, int o, int v) {
+            for (int i = 0; i < 4; i++) b[o + i] = (byte) (v >>> (8 * i));
+        }
+
+        private void track(File cpuFile, File gpuFile, java.util.concurrent.ExecutorService pool,
+                           Progress progress, String label) throws Exception {
+            if (cpuFile.length() > 128L << 20) throw new IOException("cpu.sao > 128 MB");
+            byte[] cpu = new byte[(int) cpuFile.length()];
+            try (java.io.DataInputStream in = new java.io.DataInputStream(new java.io.FileInputStream(cpuFile))) {
+                in.readFully(cpu);
+            }
+            long total = 0;
+            for (int o = 0; o + 32 <= cpu.length; ) {
+                int size = u32(cpu, o + 8), gpu = u32(cpu, o + 16);
+                if (size == 0) break;
+                if (size < 32 || size > cpu.length - o || gpu < 0) throw new IOException("cpu.sao invalid");
+                total += gpu;
+                o += size;
+            }
+            if (total != gpuFile.length()) throw new IOException("gpu.sao does not match cpu.sao");
+
+            File gpuTmp = new File(gpuFile.getPath() + ".tmp"), cpuTmp = new File(cpuFile.getPath() + ".tmp");
+            boolean changed = false;
+            long written = 0, done = 0, last = 0;
+            try {
+                try (java.io.DataInputStream in = new java.io.DataInputStream(
+                             new java.io.BufferedInputStream(new java.io.FileInputStream(gpuFile), 1 << 16));
+                     OutputStream out = new java.io.BufferedOutputStream(new FileOutputStream(gpuTmp), 1 << 16)) {
+                    for (int o = 0; o + 32 <= cpu.length; ) {
+                        int size = u32(cpu, o + 8), gpu = u32(cpu, o + 16);
+                        if (size == 0) break;
+                        byte[] blob = new byte[gpu];
+                        in.readFully(blob);
+                        done += gpu;
+                        if (u32(cpu, o) == TEX && gpu > 0 && size > 0x60) {
+                            byte[] smaller = texture(cpu, o, size, blob, pool);
+                            if (smaller != null) {
+                                blob = smaller;
+                                changed = true;
+                            }
+                        }
+                        out.write(blob);
+                        written += blob.length;
+                        o += size;
+                        if (System.currentTimeMillis() - last > 1000) {
+                            last = System.currentTimeMillis();
+                            progress.update(label + "  " + (total == 0 ? 0 : done * 100 / total) + "%");
+                        }
+                    }
+                }
+                if (changed) {
+                    try (OutputStream out = new FileOutputStream(cpuTmp)) {
+                        out.write(cpu);
+                    }
+                    if (!gpuTmp.renameTo(gpuFile) || !cpuTmp.renameTo(cpuFile)) throw new IOException("rename");
+                }
+                before += total;
+                after += changed ? written : total;
+            } finally {
+                gpuTmp.delete();
+                cpuTmp.delete();
+            }
+        }
+
+        private static int levelSize(int fmt, int w, int h) {
+            if (fmt == RGBA) return w * h * 4;
+            if (fmt == HDR) return w * h * 8;
+            return ((w + 3) / 4) * ((h + 3) / 4) * (fmt == DXT5 ? 16 : 8);
+        }
+
+        private static int levelEnd(int off, int n) {
+            return (off + n + 8 + 31) & ~31;
+        }
+
+        private static void writeLevel(java.io.ByteArrayOutputStream out, byte[] data, int off, int n) {
+            int start = out.size(), length = levelEnd(start, n) - start;
+            out.write(data, off, n);
+            for (int i = 0; i < 4; i++) out.write('>');
+            for (int i = 0; i < length - n - 8; i++) out.write(0);
+            for (int i = 0; i < 4; i++) out.write('<');
+        }
+
+        /** Nova textura (e o cabecalho ajustado), ou null se fica como esta. */
+        private byte[] texture(byte[] cpu, int o, int size, byte[] blob,
+                               java.util.concurrent.ExecutorService pool) throws Exception {
+            int w = u32(cpu, o + 0x2C), h = u32(cpu, o + 0x30), fmt = u32(cpu, o + 0x38);
+            int faces = u32(cpu, o + 0x40) != 0 ? 6 : 1, mips = u32(cpu, o + 0x3C);
+            if (fmt != RGBA && fmt != DXT1 && fmt != DXT5 && fmt != HDR && fmt != ETC1) return null;
+            if (w < 1 || h < 1 || w > 8192 || h > 8192 || mips < 1 || mips > 16) return null;
+
+            int[][] at = new int[faces][mips];
+            int off = 0;
+            for (int f = 0; f < faces; f++)
+                for (int i = 0; i < mips; i++) {
+                    int n = levelSize(fmt, Math.max(1, w >> i), Math.max(1, h >> i));
+                    if (off + (long) n + 4 > blob.length) return null;
+                    for (int k = 0; k < 4; k++) if (blob[off + n + k] != '>') return null;
+                    at[f][i] = off;
+                    off = levelEnd(off, n);
+                }
+            if (off != blob.length) return null;
+
+            int end = o + 0x60;
+            while (end < o + size && cpu[end] != 0) end++;
+            String name = new String(cpu, o + 0x60, end - o - 0x60, "ISO-8859-1");
+            name = name.substring(name.lastIndexOf('/') + 1).toLowerCase(Locale.ROOT);
+            String base = name.replace(".texture", "");
+            if (base.lastIndexOf('.') > 0) base = base.substring(0, base.lastIndexOf('.'));
+            int limit = diff;
+            boolean convertible = !name.contains("mask");
+            if (name.contains("lightmap")) {
+                limit = lightmap;
+            } else if (base.endsWith("_norm") || base.contains("normal")) {
+                limit = norm;
+                convertible = false;  // o DXT5 guarda o X no alpha
+            } else if (base.endsWith("_spec")) {
+                limit = spec;
+            }
+
+            int skip = 0;
+            while ((Math.max(w, h) >> skip) > limit && skip < mips - 1) skip++;
+            int nw = Math.max(1, w >> skip), nh = Math.max(1, h >> skip), nm = mips - skip, nfmt = fmt;
+
+            java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream(blob.length);
+            if (convertible && faces == 1 && (fmt == RGBA || fmt == DXT1 || fmt == DXT5) && Math.min(nw, nh) >= 4
+                    && !(fmt == DXT1 && transparent(blob, at[0][skip], levelSize(fmt, nw, nh)))) {
+                int[] top = decode(blob, at[0][skip], fmt, nw, nh);
+                boolean opaque = true;
+                for (int p : top)
+                    if ((p >>> 24) < 250) {
+                        opaque = false;
+                        break;
+                    }
+                if (opaque) {
+                    nfmt = ETC1;
+                    for (int i = 0; i < nm; i++) {
+                        int mw = Math.max(1, nw >> i), mh = Math.max(1, nh >> i);
+                        byte[] data = encode(i == 0 ? top : decode(blob, at[0][skip + i], fmt, mw, mh), mw, mh, pool);
+                        writeLevel(out, data, 0, data.length);
+                    }
+                }
+            }
+            if (nfmt == fmt) {
+                if (skip == 0) return null;
+                for (int f = 0; f < faces; f++)
+                    for (int i = skip; i < mips; i++)
+                        writeLevel(out, blob, at[f][i], levelSize(fmt, Math.max(1, w >> i), Math.max(1, h >> i)));
+            }
+            byte[] result = out.toByteArray();
+            put32(cpu, o + 0x10, result.length);
+            put32(cpu, o + 0x14, result.length);
+            put32(cpu, o + 0x58, result.length);
+            put32(cpu, o + 0x2C, nw);
+            put32(cpu, o + 0x30, nh);
+            put32(cpu, o + 0x38, nfmt);
+            put32(cpu, o + 0x3C, nm);
+            return result;
+        }
+
+        private static boolean transparent(byte[] d, int off, int n) {
+            for (int p = off; p < off + n; p += 8) {
+                int c0 = (d[p] & 255) | (d[p + 1] & 255) << 8, c1 = (d[p + 2] & 255) | (d[p + 3] & 255) << 8;
+                int bits = u32(d, p + 4);
+                if (c0 <= c1 && (bits & (bits >>> 1) & 0x55555555) != 0) return true;
+            }
+            return false;
+        }
+
+        /** Pixels 0xAARRGGBB. */
+        private static int[] decode(byte[] d, int off, int fmt, int w, int h) {
+            int[] out = new int[w * h];
+            if (fmt == RGBA) {  // o arquivo guarda BGRA
+                for (int i = 0; i < out.length; i++) out[i] = u32(d, off + i * 4);
+                return out;
+            }
+            int step = fmt == DXT5 ? 16 : 8, pos = off;
+            int[] color = new int[4], alpha = new int[8];
+            for (int by = 0; by < h; by += 4)
+                for (int bx = 0; bx < w; bx += 4, pos += step) {
+                    int c = pos + step - 8;
+                    int c0 = (d[c] & 255) | (d[c + 1] & 255) << 8, c1 = (d[c + 2] & 255) | (d[c + 3] & 255) << 8;
+                    int bits = u32(d, c + 4);
+                    int r0 = c0 >> 11, g0 = (c0 >> 5) & 63, b0 = c0 & 31, r1 = c1 >> 11, g1 = (c1 >> 5) & 63, b1 = c1 & 31;
+                    r0 = r0 << 3 | r0 >> 2; g0 = g0 << 2 | g0 >> 4; b0 = b0 << 3 | b0 >> 2;
+                    r1 = r1 << 3 | r1 >> 2; g1 = g1 << 2 | g1 >> 4; b1 = b1 << 3 | b1 >> 2;
+                    color[0] = argb(r0, g0, b0);
+                    color[1] = argb(r1, g1, b1);
+                    if (c0 > c1 || fmt == DXT5) {
+                        color[2] = argb((2 * r0 + r1) / 3, (2 * g0 + g1) / 3, (2 * b0 + b1) / 3);
+                        color[3] = argb((r0 + 2 * r1) / 3, (g0 + 2 * g1) / 3, (b0 + 2 * b1) / 3);
+                    } else {
+                        color[2] = argb((r0 + r1) / 2, (g0 + g1) / 2, (b0 + b1) / 2);
+                        color[3] = 0;
+                    }
+                    long abits = 0;
+                    if (fmt == DXT5) {
+                        int a0 = d[pos] & 255, a1 = d[pos + 1] & 255;
+                        alpha[0] = a0;
+                        alpha[1] = a1;
+                        if (a0 > a1) {
+                            for (int i = 1; i < 7; i++) alpha[i + 1] = ((7 - i) * a0 + i * a1) / 7;
+                        } else {
+                            for (int i = 1; i < 5; i++) alpha[i + 1] = ((5 - i) * a0 + i * a1) / 5;
+                            alpha[6] = 0;
+                            alpha[7] = 255;
+                        }
+                        for (int i = 0; i < 6; i++) abits |= (long) (d[pos + 2 + i] & 255) << (8 * i);
+                    }
+                    for (int i = 0; i < 16; i++) {
+                        int x = bx + (i & 3), y = by + (i >> 2);
+                        if (x >= w || y >= h) continue;
+                        int p = color[(bits >>> (2 * i)) & 3];
+                        if (fmt == DXT5) p = (p & 0xFFFFFF) | alpha[(int) (abits >>> (3 * i)) & 7] << 24;
+                        out[y * w + x] = p;
+                    }
+                }
+            return out;
+        }
+
+        private static int argb(int r, int g, int b) {
+            return 0xFF000000 | r << 16 | g << 8 | b;
+        }
+
+        private static byte[] encode(final int[] img, final int w, final int h,
+                                     java.util.concurrent.ExecutorService pool) throws Exception {
+            final int bw = (w + 3) / 4, bh = (h + 3) / 4;
+            final byte[] out = new byte[bw * bh * 8];
+            java.util.List<java.util.concurrent.Callable<Void>> jobs = new java.util.ArrayList<>();
+            final int rows = Math.max(1, bh / 16);
+            for (int first = 0; first < bh; first += rows) {
+                final int from = first, to = Math.min(bh, first + rows);
+                jobs.add(() -> {
+                    Block block = new Block();
+                    for (int by = from; by < to; by++)
+                        for (int bx = 0; bx < bw; bx++) {
+                            for (int i = 0; i < 16; i++) {  // repete a borda
+                                int p = img[Math.min(h - 1, by * 4 + (i >> 2)) * w + Math.min(w - 1, bx * 4 + (i & 3))];
+                                block.px[i][0] = (p >> 16) & 255;
+                                block.px[i][1] = (p >> 8) & 255;
+                                block.px[i][2] = p & 255;
+                            }
+                            block.write(out, (by * bw + bx) * 8);
+                        }
+                    return null;
+                });
+            }
+            for (java.util.concurrent.Future<Void> f : pool.invokeAll(jobs)) f.get();
+            return out;
+        }
+
+        /** Um bloco 4x4: pixels e areas de trabalho, uma por thread. */
+        private static final class Block {
+            final int[][] px = new int[16][3];
+            private final int[][] q = new int[2][3], bases = new int[2][3];
+            private final double[][] avg = new double[2][3];
+            private final double[] lum = new double[8], fixed = new double[8];
+
+            /** Melhor tabela para uma metade; os indices (2 bits) ficam em index[]. */
+            private double fit(int[] half, int[] base, int[] table, int[] index, int side) {
+                for (int i = 0; i < 8; i++) {
+                    int[] c = px[half[i]];
+                    int r = c[0] - base[0], g = c[1] - base[1], b = c[2] - base[2];
+                    double d = (r + g + b) / 3.0;
+                    lum[i] = d;
+                    fixed[i] = r * r + g * g + b * b - 3 * d * d;
+                }
+                double best = Double.MAX_VALUE;
+                for (int t = 0; t < 8; t++) {
+                    int small = TABLES[t][0], large = TABLES[t][1];
+                    double middle = (small + large) / 2.0, error = 0;
+                    for (int i = 0; i < 8; i++) {
+                        double a = Math.abs(lum[i]), m = a - (a > middle ? large : small);
+                        error += fixed[i] + 3 * m * m;
+                    }
+                    if (error < best) {
+                        best = error;
+                        table[side] = t;
+                    }
+                }
+                double middle = (TABLES[table[side]][0] + TABLES[table[side]][1]) / 2.0;
+                for (int i = 0; i < 8; i++)
+                    index[half[i]] = (lum[i] >= 0 ? 0 : 2) + (Math.abs(lum[i]) > middle ? 1 : 0);
+                return best;
+            }
+
+            void write(byte[] out, int at) {
+                double best = Double.MAX_VALUE;
+                int[] table = new int[2], index = new int[16];
+                for (int flip = 0; flip < 2; flip++) {
+                    for (int s = 0; s < 2; s++)
+                        for (int k = 0; k < 3; k++) {
+                            int sum = 0;
+                            for (int i : HALVES[flip][s]) sum += px[i][k];
+                            avg[s][k] = sum / 8.0;
+                            q[s][k] = (int) (avg[s][k] * 31 / 255 + 0.5);
+                        }
+                    boolean differential = true;
+                    for (int k = 0; k < 3; k++) {
+                        int delta = q[1][k] - q[0][k];
+                        if (delta < -4 || delta > 3) differential = false;
+                    }
+                    int[] color = new int[3];
+                    for (int k = 0; k < 3; k++) {
+                        if (differential) {
+                            color[k] = q[0][k] << 3 | ((q[1][k] - q[0][k]) & 7);
+                            for (int s = 0; s < 2; s++) bases[s][k] = q[s][k] << 3 | q[s][k] >> 2;
+                        } else {
+                            int a = (int) (avg[0][k] / 17 + 0.5), b = (int) (avg[1][k] / 17 + 0.5);
+                            color[k] = a << 4 | b;
+                            bases[0][k] = a * 17;
+                            bases[1][k] = b * 17;
+                        }
+                    }
+                    double error = fit(HALVES[flip][0], bases[0], table, index, 0)
+                            + fit(HALVES[flip][1], bases[1], table, index, 1);
+                    if (error < best) {
+                        best = error;
+                        int bits = 0;
+                        for (int i = 0; i < 16; i++) {
+                            int bit = (i & 3) * 4 + (i >> 2);  // ETC1 numera por coluna
+                            bits |= (index[i] >> 1) << (16 + bit);
+                            bits |= (index[i] & 1) << bit;
+                        }
+                        for (int k = 0; k < 3; k++) out[at + k] = (byte) color[k];
+                        out[at + 3] = (byte) (table[0] << 5 | table[1] << 2 | (differential ? 2 : 0) | flip);
+                        for (int k = 0; k < 4; k++) out[at + 4 + k] = (byte) (bits >>> (24 - 8 * k));
+                    }
+                }
+            }
+        }
+    }
+
+    File original() {''')
+
+# botao "Otimizar pistas" na tela de mods
+edit(_J, '        private boolean busy;\n', '        private boolean busy;\n        private android.app.AlertDialog waiting;\n')
+edit(_J, '            getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);\n            new Thread(() -> {\n',
+     '            waiting = wait;\n            getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);\n            new Thread(() -> {\n')
+edit(_J, '            for (int i = 0; i < order.size(); i++) {\n                final int at = i;\n',
+     '            page.addView(button(t("Otimizar pistas", "Optimize tracks"), this::askOptimize));\n'
+     '            for (int i = 0; i < order.size(); i++) {\n                final int at = i;\n')
+edit(_J, '        private void move(int at, int by) {', r'''        private void askOptimize() {
+            final int[][] limits = {{512, 256}, {1024, 512}, {256, 128}};  // diffuse, normal/specular
+            new android.app.AlertDialog.Builder(this)
+                    .setTitle(t("Otimizar pistas dos mods ativos", "Optimize tracks of enabled mods"))
+                    .setItems(new String[] {t("Equilibrado (512)", "Balanced (512)"),
+                            t("Mais nitidez (1024)", "Sharper (1024)"), t("Mais leve (256)", "Lighter (256)")},
+                            (d, which) -> confirmOptimize(limits[which]))
+                    .setNegativeButton(t("Cancelar", "Cancel"), null).show();
+        }
+
+        private void confirmOptimize(final int[] limit) {
+            new android.app.AlertDialog.Builder(this)
+                    .setMessage(t("As pistas copiadas para o jogo serão alteradas. Para desfazer, apague o mod e importe de novo.",
+                            "The track files copied into the game will be changed. To undo, delete the mod and import it again."))
+                    .setPositiveButton(t("Otimizar", "Optimize"), (d, w) -> run(() -> optimize(limit)))
+                    .setNegativeButton(t("Cancelar", "Cancel"), null).show();
+        }
+
+        private String optimize(int[] limit) {
+            java.util.List<File[]> pairs = new java.util.ArrayList<>();
+            for (String line : order)
+                if (line.startsWith("+")) SaoOpt.find(new File(mods, line.substring(1)), pairs);
+            if (pairs.isEmpty())
+                return t("Nenhum par .cpu.sao + .gpu.sao nos mods ativos.", "No .cpu.sao + .gpu.sao pair in the enabled mods.");
+            SaoOpt opt = new SaoOpt();
+            opt.diff = limit[0];
+            opt.norm = opt.spec = limit[1];
+            final android.app.AlertDialog dialog = waiting;
+            opt.run(pairs, text -> runOnUiThread(() -> {
+                if (dialog.isShowing())
+                    dialog.setMessage(t("Otimizando... não feche.\n", "Optimizing... do not close.\n") + text);
+            }));
+            String result = t("Pistas: ", "Tracks: ") + opt.tracks
+                    + String.format(Locale.ROOT, "\nGPU: %.1f MB -> %.1f MB", opt.before / 1e6, opt.after / 1e6);
+            if (opt.failed > 0)
+                result += t("\nCom erro (não alteradas): ", "\nFailed (unchanged): ") + opt.failed + "\n" + opt.firstError;
+            return result + t("\nToque em Aplicar.", "\nTap Apply.");
+        }
+
+        private void move(int at, int by) {''')
+print("patch.py: otimizador de pistas ok")
