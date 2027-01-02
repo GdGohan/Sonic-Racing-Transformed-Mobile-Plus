@@ -5601,3 +5601,25 @@ _p.write_text(_head + _a + _tail.replace(_jt, _jt.replace("                     
     "                        if (port == 0) { if (n > 10) Chat.receive(a, f[5], f[6], f[9], f, 10, n - 10); continue; }\n"
     "                        f[3] = f[1];\n"), 1), "utf-8")
 print("patch.py: chat do multiplayer ok")
+
+# ---- online original (Google Play): modo de rastreio, ligado pelo arquivo "gplay" ao lado do "lan" ----
+edit(_M, '    A::set_text_rasterizer(rasterize);\n',
+     '    A::set_text_rasterizer(rasterize);\n'
+     '    if (access((base + "/gplay").c_str(), F_OK) == 0) setenv("SAART_GPLAY", "1", 1);\n')
+edit(_MT, '    const bool online = c->r[1] == 1;\n',
+     '    if (c->r[1] == 1 && std::getenv("SAART_GPLAY")) {  // segue o caminho original do jogo\n'
+     '        std::fprintf(stderr, "[gplay] botao Online original\\n");\n'
+     '        saart_set_online(0);\n'
+     '        saart_set_chat(0);\n'
+     '        return fn_004915c4_orig(c);\n'
+     '    }\n'
+     '    const bool online = c->r[1] == 1;\n')
+_gp = [("_Z15getAndroidPeersv", "c->r[0] = 0;"), ("_Z16useGoogleSocketsv", "c->r[0] = 0;"),
+       ("_Z18havePassedPeerListv", "c->r[0] = 0;"), ("_Z18resetGoogleSocketsv", "(void)c;"),
+       ("_Z19IsPeerWithoutAvatarPKc", "c->r[0] = 0;"), ("_Z19setUseGoogleSocketsb", "(void)c;"),
+       ("_Z22androidNetPlayResetAllv", "(void)c;"), ("_Z25haveAcceptedNetPlayInvitev", "c->r[0] = 0;")]
+for _n, _b in _gp:  # registra so a primeira chamada de cada uma
+    edit(_JNI, '    {"%s", [](CPUState* c) { %s }},\n' % (_n, _b),
+         '    {"%s", [](CPUState* c) { static bool seen; if (!seen) { seen = true; '
+         'std::fprintf(stderr, "[gplay] %s\\n"); } %s }},\n' % (_n, _n, _b))
+print("patch.py: rastreio do online original ok")
